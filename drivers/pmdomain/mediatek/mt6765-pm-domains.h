@@ -50,6 +50,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6765[] = {
 		.pwr_sta2nd_offs = MT6765_PWR_STATUS_2ND,
 		.sram_pdn_bits = GENMASK(8, 8),
 		.sram_pdn_ack_bits = GENMASK(12, 12),
+			.caps = MTK_SCPD_ALWAYS_ON,
 	},
 	[MT6765_POWER_DOMAIN_MFG] = {
 		.name = "mfg",
