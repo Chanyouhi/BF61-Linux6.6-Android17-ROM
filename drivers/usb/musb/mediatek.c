@@ -69,6 +69,16 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 	u8 devctl = readb(musb->mregs + MUSB_DEVCTL);
 	enum usb_role new_role;
 
+	/*
+	 * BF61: a Type-C disconnect may stop at USB_ROLE_NONE without
+	 * generating MUSB_INTR_DISCONNECT, so musb_g_disconnect() (and its
+	 * wake-lock release) may never run.  Release the USB suspend lock on
+	 * every transition to NONE.  Do not release it on MUSB_INTR_SUSPEND:
+	 * that is a bus suspend while the cable is still attached.
+	 */
+	if (role == USB_ROLE_NONE && musb->usb_lock)
+		__pm_relax(musb->usb_lock);
+
 	if (role == glue->role)
 		return 0;
 
@@ -335,6 +345,9 @@ static int mtk_musb_exit(struct musb *musb)
 {
 	struct device *dev = musb->controller;
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
+
+	if (musb->usb_lock)
+		__pm_relax(musb->usb_lock);
 
 	mtk_otg_switch_exit(glue);
 	phy_power_off(glue->phy);
