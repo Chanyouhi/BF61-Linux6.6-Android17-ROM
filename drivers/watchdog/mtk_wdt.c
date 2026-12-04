@@ -66,6 +66,11 @@
 static bool nowayout = WATCHDOG_NOWAYOUT;
 static unsigned int timeout;
 
+bool mtk_wdt_keep_on_suspend;
+EXPORT_SYMBOL_GPL(mtk_wdt_keep_on_suspend);
+
+static struct mtk_wdt_dev *mtk_wdt_global;
+
 struct mtk_wdt_dev {
 	struct watchdog_device wdt_dev;
 	void __iomem *wdt_base;
@@ -73,6 +78,7 @@ struct mtk_wdt_dev {
 	struct reset_controller_dev rcdev;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
+	bool force_extrst;
 };
 
 struct mtk_wdt_data {
@@ -294,8 +300,10 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		reg |= (WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
 	else
 		reg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
-	if (mtk_wdt->disable_wdt_extrst)
+	if (mtk_wdt->disable_wdt_extrst && !mtk_wdt->force_extrst)
 		reg &= ~WDT_MODE_EXRST_EN;
+	else
+		reg |= WDT_MODE_EXRST_EN;
 	if (mtk_wdt->reset_by_toprgu)
 		reg |= WDT_MODE_CNT_SEL;
 	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
@@ -303,6 +311,27 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 
 	return 0;
 }
+
+/*
+ * BF61 S1 bisect: force a TOPRGU reset (not PMIC cold reset) so pstore can
+ * survive a hung suspend.  This is deliberately not part of the normal
+ * watchdog API; only the SPM test sysfs calls it.
+ */
+int mtk_wdt_force_start(unsigned int timeout)
+{
+	struct mtk_wdt_dev *mtk_wdt = mtk_wdt_global;
+
+	if (!mtk_wdt)
+		return -ENODEV;
+	if (timeout < WDT_MIN_TIMEOUT || timeout > WDT_MAX_TIMEOUT)
+		return -EINVAL;
+
+	mtk_wdt->force_extrst = true;
+	mtk_wdt->wdt_dev.pretimeout = 0;
+	mtk_wdt->wdt_dev.timeout = timeout;
+	return mtk_wdt_start(&mtk_wdt->wdt_dev);
+}
+EXPORT_SYMBOL_GPL(mtk_wdt_force_start);
 
 static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
 				  unsigned int timeout)
@@ -430,12 +459,18 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	mtk_wdt->reset_by_toprgu =
 		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
 
+	mtk_wdt_global = mtk_wdt;
 	return 0;
 }
 
 static int mtk_wdt_suspend(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+
+	if (mtk_wdt_keep_on_suspend) {
+		dev_info(dev, "keep_toprgu_wdt: not stopping watchdog for suspend\n");
+		return 0;
+	}
 
 	if (watchdog_active(&mtk_wdt->wdt_dev))
 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
@@ -446,6 +481,15 @@ static int mtk_wdt_suspend(struct device *dev)
 static int mtk_wdt_resume(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+
+	if (mtk_wdt_keep_on_suspend) {
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+		mtk_wdt_stop(&mtk_wdt->wdt_dev);
+		mtk_wdt->force_extrst = false;
+		mtk_wdt_keep_on_suspend = false;
+		dev_info(dev, "keep_toprgu_wdt: stopped after resume\n");
+		return 0;
+	}
 
 	if (watchdog_active(&mtk_wdt->wdt_dev)) {
 		mtk_wdt_start(&mtk_wdt->wdt_dev);

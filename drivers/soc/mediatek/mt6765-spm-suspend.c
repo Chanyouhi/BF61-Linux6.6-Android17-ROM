@@ -18,6 +18,7 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/bitops.h>
+#include <linux/console.h>
 #include <linux/cpu.h>
 #include <linux/delay.h>
 #include <linux/init.h>
@@ -48,6 +49,8 @@
 #define PW_WAKE_SRC                         12U
 
 #define SPM_ARGS_SPMFW_IDX                  0U
+#define SPM_ARGS_SUSPEND                    2U
+#define SPM_ARGS_SUSPEND_FINISH             3U
 #define SPM_ARGS_PCM_WDT                    8U
 #define SPM_ARGS_SET_WAKEUP_IRQ             10U
 #define SPM_ARGS_SET_SPM_IRQ0               11U
@@ -218,6 +221,10 @@ static u32 spm_last_pre_wfi_isr;
 static u64 spm_last_pre_wfi_ns;
 static u32 spm_last_pre_wfi_wdt;
 static bool spm_wdt_armed;
+static int spm_dry_step;
+static bool spm_blackbox;
+static bool spm_console_suspend_saved = true;
+static char spm_last_bb[64] = "none";
 
 static bool sspm_enable;
 static bool sspm_present;
@@ -229,6 +236,8 @@ static int sspm_last_ret;
 static u64 sspm_last_us;
 
 extern bool mtk_psci_cluster_pdn_skip;
+extern bool mtk_wdt_keep_on_suspend;
+extern int mtk_wdt_force_start(unsigned int timeout);
 
 static void __iomem *spm_base;
 static void __iomem *mcucfg_base;
@@ -577,14 +586,177 @@ static int mt6765_spm_enter_hybrid(void)
 	return 0;
 }
 
-static int mt6765_spm_enter_spm(void)
+static void mt6765_spm_blackbox(const char *phase)
+{
+	if (!spm_base)
+		return;
+
+	strscpy(spm_last_bb, phase, sizeof(spm_last_bb));
+	if (!spm_blackbox)
+		return;
+
+	pr_emerg("BF61-BB dry=%d phase=%s pwr=0x%08x r13=0x%08x r15=0x%08x assert=0x%08x isr=0x%08x flags=0x%08x flags1=0x%08x\n",
+		 spm_dry_step, phase,
+		 readl_relaxed(spm_base + SPM_PWR_STATUS),
+		 readl_relaxed(spm_base + SPM_PCM_REG13_DATA),
+		 readl_relaxed(spm_base + SPM_PCM_REG15_DATA),
+		 readl_relaxed(spm_base + SPM_PCM_REG_DATA_INI),
+		 readl_relaxed(spm_base + SPM_IRQ_STA),
+		 spm_pcm_flags, spm_pcm_flags1);
+}
+
+static void mt6765_spm_wdt_arm(void)
+{
+	mt6765_spm_blackbox("wdt-arm-before");
+	mt6765_spm_pcm_wdt(true);
+	mt6765_spm_blackbox("wdt-arm-after");
+}
+
+static void mt6765_spm_wdt_off(void)
+{
+	mt6765_spm_blackbox("wdt-off-before");
+	mt6765_spm_pcm_wdt(false);
+	mt6765_spm_blackbox("wdt-off-after");
+}
+
+static void mt6765_spm_irq_backup(void)
 {
 	struct arm_smccc_res res;
+
+	mt6765_spm_blackbox("irq-backup-before");
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_BACKUP,
+		      0, 0, 0, 0, 0, 0, &res);
+	mt6765_spm_blackbox("irq-backup-after");
+}
+
+static void mt6765_spm_irq_restore(void)
+{
+	struct arm_smccc_res res;
+
+	mt6765_spm_blackbox("irq-restore-before");
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_RESTORE,
+		      0, 0, 0, 0, 0, 0, &res);
+	mt6765_spm_blackbox("irq-restore-after");
+}
+
+static void mt6765_spm_suspend_args(u32 flags, u32 flags1, u32 timer_val)
+{
+	struct arm_smccc_res res;
+
+	mt6765_spm_blackbox("suspend-args-before");
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_SUSPEND_ARGS,
+		      flags, flags1, timer_val, spm_resource_req,
+		      0, 0, 0, &res);
+	mt6765_spm_blackbox("suspend-args-after");
+}
+
+static int mt6765_spm_sspm_suspend(void)
+{
+	int ret;
+
+	if (!sspm_enable)
+		return 0;
+
+	mt6765_spm_blackbox("sspm-suspend-before");
+	ret = mt6765_sspm_send(BF61_SSPM_CMD_SUSPEND, BF61_SSPM_TIMEOUT_MS);
+	mt6765_spm_blackbox("sspm-suspend-after");
+	return ret;
+}
+
+static void mt6765_spm_sspm_resume(void)
+{
+	if (!sspm_enable)
+		return;
+
+	mt6765_spm_blackbox("sspm-resume-before");
+	mt6765_sspm_send(BF61_SSPM_CMD_RESUME, BF61_SSPM_TIMEOUT_MS);
+	mt6765_spm_blackbox("sspm-resume-after");
+}
+
+static int mt6765_spm_dry_run(int step)
+{
+	u32 timer_val = spm_timer_sec ? spm_timer_sec * 32768U : PCM_TIMER_MAX;
+	bool sspm_suspended = false;
+	int ret = 0;
+
+	if (step < 1 || step > 6)
+		return -EINVAL;
+
+	pr_info("dry_step=%d begin\n", step);
+	mt6765_spm_blackbox("dry-begin");
+
+	mt6765_spm_wdt_arm();
+	if (step == 1)
+		goto out_wdt;
+
+	mt6765_spm_irq_backup();
+	if (step == 2)
+		goto out_irq;
+
+	ret = mt6765_spm_sspm_suspend();
+	if (ret)
+		goto out_irq;
+	sspm_suspended = sspm_enable;
+	if (step == 3)
+		goto out_sspm;
+
+	mt6765_spm_suspend_args(spm_pcm_flags, spm_pcm_flags1, timer_val);
+	if (step == 4)
+		goto out_sspm;
+
+	if (step == 5) {
+		u32 flags = spm_pcm_flags | SPM_FLAG_DIS_CPU_PDN;
+		struct arm_smccc_res res;
+
+		mt6765_spm_suspend_args(flags, spm_pcm_flags1, timer_val);
+		mt6765_spm_blackbox("cmd2-before");
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND,
+			      0, 0, 0, 0, 0, 0, &res);
+		mt6765_spm_blackbox("cmd2-after");
+		mt6765_spm_blackbox("wfi-before");
+		cpu_do_idle();
+		mt6765_spm_blackbox("wfi-after");
+		mt6765_spm_blackbox("cmd3-before");
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND_FINISH,
+			      0, 0, 0, 0, 0, 0, &res);
+		mt6765_spm_blackbox("cmd3-after");
+	} else if (step == 6) {
+		u32 flags = spm_pcm_flags | SPM_FLAG_DIS_CPU_PDN;
+
+		mt6765_spm_suspend_args(flags, spm_pcm_flags1, timer_val);
+		mt6765_spm_blackbox("psci6-before");
+		ret = psci_cpu_suspend_enter(BF61_PSCI_SUSPEND_STATE);
+		mt6765_spm_blackbox("psci6-after");
+	}
+
+	mt6765_spm_snapshot_wake_status();
+	spm_last_wr = mt6765_spm_wr_name();
+
+out_sspm:
+	if (sspm_suspended)
+		mt6765_spm_sspm_resume();
+out_irq:
+	mt6765_spm_irq_restore();
+	mt6765_spm_clear_irq();
+out_wdt:
+	mt6765_spm_wdt_off();
+	pr_info("dry_step=%d done ret=%d\n", step, ret);
+	return ret;
+}
+
+static int mt6765_spm_enter_spm(void)
+{
+	bool sspm_suspended = false;
 	u32 timer_val;
 	int ret;
 
 	if (!spm_ready)
 		return -EAGAIN;
+
+	if (spm_dry_step) {
+		pr_info("dry_step=%d requested; skipping normal S1\n", spm_dry_step);
+		return mt6765_spm_dry_run(spm_dry_step);
+	}
 
 	/*
 	 * CPU1..7 must really be SPMC-powered-off before BL31 triggers the
@@ -634,38 +806,35 @@ static int mt6765_spm_enter_spm(void)
 	 * not be reset by it, so the power-state precondition above must be
 	 * correct before relying on the WDT.
 	 */
-	mt6765_spm_pcm_wdt(true);
+	mt6765_spm_wdt_arm();
+	mt6765_spm_irq_backup();
 
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_BACKUP,
-		      0, 0, 0, 0, 0, 0, &res);
-
-	if (sspm_enable) {
-		ret = mt6765_sspm_send(BF61_SSPM_CMD_SUSPEND, BF61_SSPM_TIMEOUT_MS);
-		if (ret) {
-			pr_err("SSPM SPM_SUSPEND failed (%d); aborting S1\n", ret);
-			mt6765_spm_pcm_wdt(false);
-			return ret;
-		}
+	ret = mt6765_spm_sspm_suspend();
+	if (ret) {
+		pr_err("SSPM SPM_SUSPEND failed (%d); aborting S1\n", ret);
+		goto out_irq;
 	}
+	sspm_suspended = sspm_enable;
 
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_SUSPEND_ARGS,
-		      spm_pcm_flags, spm_pcm_flags1, timer_val,
-		      spm_resource_req, 0, 0, 0, &res);
+	mt6765_spm_suspend_args(spm_pcm_flags, spm_pcm_flags1, timer_val);
 
+	mt6765_spm_blackbox("pre-wfi-snapshot");
 	mt6765_spm_pre_wfi_snapshot();
 
+	mt6765_spm_blackbox("psci-before");
 	ret = psci_cpu_suspend_enter(BF61_PSCI_SUSPEND_STATE);
+	mt6765_spm_blackbox("psci-after");
 
 	mt6765_spm_snapshot_wake_status();
 	spm_last_wr = mt6765_spm_wr_name();
 
-	if (sspm_enable)
-		mt6765_sspm_send(BF61_SSPM_CMD_RESUME, BF61_SSPM_TIMEOUT_MS);
+	if (sspm_suspended)
+		mt6765_spm_sspm_resume();
 
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_RESTORE,
-		      0, 0, 0, 0, 0, 0, &res);
+out_irq:
+	mt6765_spm_irq_restore();
 	mt6765_spm_clear_irq();
-	mt6765_spm_pcm_wdt(false);
+	mt6765_spm_wdt_off();
 
 	spm_last_ret = ret;
 	spm_sleep_count++;
@@ -721,7 +890,8 @@ static int mt6765_spm_begin(suspend_state_t state)
 
 static int mt6765_spm_prepare(void)
 {
-	if (spm_use_psci_deep && mtk_psci_cluster_pdn_skip) {
+	if (spm_use_psci_deep && mtk_psci_cluster_pdn_skip &&
+	    !(spm_dry_step >= 1 && spm_dry_step <= 4)) {
 		pr_err("refusing spm_psci: psci_cluster_pdn_skip=1 is not a valid S1 state\n");
 		return -EBUSY;
 	}
@@ -1016,6 +1186,103 @@ static ssize_t last_pre_wfi_show(struct kobject *kobj,
 
 static struct kobj_attribute last_pre_wfi_attr = __ATTR_RO(last_pre_wfi);
 
+static ssize_t dry_step_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	return sysfs_emit(buf, "%d\n", spm_dry_step);
+}
+
+static ssize_t dry_step_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	int step;
+	int ret = kstrtoint(buf, 0, &step);
+
+	if (ret)
+		return ret;
+	if (step < 0 || step > 6)
+		return -EINVAL;
+
+	spm_dry_step = step;
+	pr_info("dry_step=%d; blackbox=%d keep_toprgu=%d\n",
+		step, spm_blackbox, mtk_wdt_keep_on_suspend);
+	return count;
+}
+
+static struct kobj_attribute dry_step_attr = __ATTR_RW(dry_step);
+
+static ssize_t blackbox_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	return sysfs_emit(buf, "%d last=%s\n", spm_blackbox, spm_last_bb);
+}
+
+static ssize_t blackbox_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	bool val;
+	int ret = kstrtobool(buf, &val);
+
+	if (ret)
+		return ret;
+
+	if (val && !spm_blackbox) {
+		spm_console_suspend_saved = console_suspend_enabled;
+		console_suspend_enabled = false;
+		pr_info("blackbox on: console suspend disabled for pstore capture\n");
+	} else if (!val && spm_blackbox) {
+		console_suspend_enabled = spm_console_suspend_saved;
+		pr_info("blackbox off: console suspend restored to %d\n",
+			spm_console_suspend_saved);
+	}
+	spm_blackbox = val;
+	return count;
+}
+
+static struct kobj_attribute blackbox_attr = __ATTR_RW(blackbox);
+
+static ssize_t keep_toprgu_wdt_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", mtk_wdt_keep_on_suspend);
+}
+
+static ssize_t keep_toprgu_wdt_store(struct kobject *kobj,
+				     struct kobj_attribute *attr,
+				     const char *buf, size_t count)
+{
+	bool val;
+	int ret = kstrtobool(buf, &val);
+
+	if (ret)
+		return ret;
+
+	if (val) {
+		ret = mtk_wdt_force_start(20);
+		if (ret) {
+			pr_err("TOPRGU force start failed: %d\n", ret);
+			return ret;
+		}
+		mtk_wdt_keep_on_suspend = true;
+		pr_info("TOPRGU WDT armed 20s and kept through suspend\n");
+	} else {
+		mtk_wdt_keep_on_suspend = false;
+		pr_info("TOPRGU keep disabled (hardware may run until reboot)\n");
+	}
+	return count;
+}
+
+static struct kobj_attribute keep_toprgu_wdt_attr =
+	__ATTR_RW(keep_toprgu_wdt);
+
+static ssize_t last_bb_show(struct kobject *kobj, struct kobj_attribute *attr,
+			    char *buf)
+{
+	return sysfs_emit(buf, "%s\n", spm_last_bb);
+}
+
+static struct kobj_attribute last_bb_attr = __ATTR_RO(last_bb);
+
 static ssize_t pcm_flags_show(struct kobject *kobj, struct kobj_attribute *attr,
 			      char *buf)
 {
@@ -1153,6 +1420,10 @@ static struct attribute *mt6765_spm_attrs[] = {
 	&pcm_flags_attr.attr,
 	&pcm_flags1_attr.attr,
 	&timer_sec_attr.attr,
+	&dry_step_attr.attr,
+	&blackbox_attr.attr,
+	&keep_toprgu_wdt_attr.attr,
+	&last_bb_attr.attr,
 	&pre_wfi_debug_attr.attr,
 	&last_pre_wfi_attr.attr,
 	&sspm_enable_attr.attr,
