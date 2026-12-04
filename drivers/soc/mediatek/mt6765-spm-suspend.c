@@ -1061,10 +1061,12 @@ static int mt6765_spm_enter_spm(void)
 	    SPM_LP3_REQUIRED_FLAGS1)
 		pr_warn("spm_psci: flags1=0x%08x misses LP3 mandatory bits 0x%08x; expect PCM assert 0xb1/0x3f\n",
 			spm_pcm_flags1, (u32)SPM_LP3_REQUIRED_FLAGS1);
-	mt6765_spm_install_wake_irqs();
-	pr_info("spm_psci: wake_src=0x%08x (EINT INTID %u, SPM0 INTID %u)\n",
-		mt6765_spm_get_wake_src(), BF61_GIC_INTID_EINT,
-		BF61_GIC_INTID_SPM0);
+	/*
+	 * Do not re-issue SPM_ARGS cmd 10/11 or the 0xC200022B getter here.
+	 * Wave 5 did that after CPU1..7 were already off; the first real S1
+	 * then crashed inside BL31.  Wave 4 installs the EINT171/SPM0 wake
+	 * IRQ table once in __init and keeps enter() free of those SMCs.
+	 */
 	timer_val = spm_timer_sec ? spm_timer_sec * 32768U : PCM_TIMER_MAX;
 
 	/*
