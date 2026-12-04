@@ -40,6 +40,7 @@
 #define MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS  0xC2000221U
 #define MTK_SIP_KERNEL_SPM_IRQ0_HANDLER     0xC2000222U
 #define MTK_SIP_KERNEL_SPM_VCOREFS_ARGS     0xC2000226U
+#define MTK_SIP_KERNEL_SPM_SET_PWR_CTRL_ARGS 0xC2000224U
 #define MTK_SIP_KERNEL_SPM_ARGS             0xC200022AU
 #define MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS 0xC200022BU
 
@@ -178,15 +179,38 @@
  */
 #define SPM_S1_L0_FLAGS                     0x000f02deU
 #define SPM_S1_L0_FLAGS1                    0x1fff8018U
-#define SPM_S1_LEVEL_MAX                    14
+#define SPM_S1_LEVEL_MAX                    20
 #define SPM_S0_KICK_FALLBACK_FLAGS          0x00080098U
+
+/*
+ * pcm_allinone_lp3_1866_v7.2.7 mandatory flags1 bits:
+ *   bit3  DISABLE_PWRAP_CLK_SWITCH
+ *   bit17 DIS_IMP_DIS
+ *   bit18 DIS_IMP_COPY
+ *   bit19 DIS_EMI_TOGGLE_WORKAROUND
+ *   bit21 DIS_DRAM_DLL_OFF
+ *   bit28 DIS_SRCVOLTEN_OFF
+ * Clearing bit21 or bit28 asserts at entry (0xb1); clearing 17/18/19
+ * asserts on resume (0x3f).  Do not use L11..L14 or stock flags1=0.
+ */
+#define SPM_LP3_REQUIRED_FLAGS1             (BIT(3) | BIT(17) | BIT(18) | \
+					     BIT(19) | BIT(21) | BIT(28))
+
+/*
+ * Stock 4.19 arms the PCM timer from get_dynamic_period(); the fallback
+ * in mtk_spm_internal.c is 5401 s and the stock maximum is 36 h.  Keep the
+ * same daily-suspend behaviour instead of waking every 2 s.  The sysfs
+ * timer_sec override is still used by the wake/stress tests.
+ */
+#define SPM_DEFAULT_TIMER_SEC               5401U
+#define SPM_TIMER_MAX_SEC                   (36U * 3600U)
 
 static u32 spm_pcm_flags = SPM_S1_L0_FLAGS;
 static u32 spm_pcm_flags1 = SPM_S1_L0_FLAGS1;
 static int spm_s1_level;
 static u32 spm_psci_state = BF61_PSCI_SUSPEND_STATE;
 static bool spm_psci_cpu_pm = true;
-static u32 spm_timer_sec = 2U;
+static u32 spm_timer_sec = SPM_DEFAULT_TIMER_SEC;
 static u32 spm_resource_req;
 static bool spm_use_psci_deep;
 static bool spm_use_cmd2;
@@ -258,8 +282,15 @@ struct spm_flag_level {
 
 /*
  * Progressive bisection ladder.  L0 is the safe first-S1 level; each next
- * level releases one more stock power-down/DVS feature.  L14 is the exact
- * stock suspend value (0x00080098 / 0x00000000).
+ * level releases one more stock power-down/DVS feature.
+ *
+ * L10 (0x00080098 / 0x102e0008) is the lowest *clean* LP3-1866 level on
+ * this PCM firmware: bits 3, 17, 18, 19, 21 and 28 are all mandatory for
+ * pcm_allinone_lp3_1866_v7.2.7.  L11..L14 are the original cumulative
+ * steps and are kept only as negative controls: L11 clears bit21 and
+ * asserts at PC 0xb1, L12 clears bits 17/18/19 and asserts at PC 0x3f on
+ * resume, L13/L14 clear bit28 and assert at PC 0xb1.  L15..L20 clear one
+ * bit at a time so the mandatory-bit matrix can be reproduced on hardware.
  */
 static const struct spm_flag_level spm_flag_ladder[] = {
 	{ "L0-safe",        0x000f02deU, 0x1fff8018U },
@@ -277,6 +308,12 @@ static const struct spm_flag_level spm_flag_ladder[] = {
 	{ "L12-imp-emi",    0x00080098U, 0x10000008U },
 	{ "L13-srcvolten",  0x00080098U, 0x00000008U },
 	{ "L14-pwrap-stock", 0x00080098U, 0x00000000U },
+	{ "L15-min-pwrap",  0x00080098U, 0x102e0000U },
+	{ "L16-min-imp-dis", 0x00080098U, 0x102c0008U },
+	{ "L17-min-imp-copy", 0x00080098U, 0x102a0008U },
+	{ "L18-min-emi-tog", 0x00080098U, 0x10260008U },
+	{ "L19-min-srcvolt", 0x00080098U, 0x002e0008U },
+	{ "L20-min-ddr-dll", 0x00080098U, 0x100e0008U },
 };
 
 static int mt6765_spm_apply_level(int level)
@@ -499,6 +536,56 @@ static u32 mt6765_spm_get_wake_src(void)
 		      SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0,
 		      0, 0, 0, 0, &res);
 	return res.a0;
+}
+
+static void mt6765_spm_set_wake_src(u32 mask)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_SET_PWR_CTRL_ARGS,
+		      SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, mask,
+		      0, 0, 0, 0, &res);
+}
+
+/*
+ * PCM assertion checkpoints observed on pcm_allinone_lp3_1866_v7.2.7.
+ * The names come from the flag-delta and timing, not from PCM source:
+ *   0xb1 = entry checkpoint reached before 26M/DDR leaves the active
+ *          state; only clearing bit21 (DRAM DLL off) or bit28
+ *          (SRCVOLTEN off) triggers it, with timer_out ~= 0x1c and
+ *          pasr/off26m still zero.
+ *   0x3f = resume checkpoint after a completed sleep; only clearing
+ *          bits 17/18/19 (IMP_DIS/IMP_COPY/EMI toggle workaround)
+ *          reaches it, after timer_out ~= 0x100a0 with off26m=99%.
+ */
+static const char *mt6765_spm_assert_name(u32 pc)
+{
+	switch (pc) {
+	case 0x00000000:
+		return "NONE";
+	case 0x000000b1:
+		return "LP3_ENTRY_DDR_DLL_SRCVOLT";
+	case 0x0000003f:
+		return "LP3_RESUME_IMP_EMI";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+/*
+ * BL31 keeps a four-entry wake-IRQ table for the PCM post path.  cmd 10
+ * stores EINT (GIC INTID 171) and cmd 11 installs the table plus the
+ * SPM0 IRQ (181).  The table is normally installed at probe time; repeat
+ * it before S1 so a previous cmd 12/13 experiment cannot leave it stale.
+ */
+static void mt6765_spm_install_wake_irqs(void)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SET_WAKEUP_IRQ,
+		      BF61_GIC_INTID_EINT, 0, 0, 0, 0, 0, &res);
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SET_SPM_IRQ0,
+		      BF61_GIC_INTID_SPM0, 0, 0, 0, 0, 0, &res);
 }
 
 static void mt6765_spm_snapshot_wake_status(void)
@@ -969,6 +1056,15 @@ static int mt6765_spm_enter_spm(void)
 	pr_info("S1 enter: level=%d pcm_flags=0x%08x pcm_flags1=0x%08x pwr=0x%08x timer=%u\n",
 		spm_s1_level, spm_pcm_flags, spm_pcm_flags1,
 		spm_last_pwr_sta, spm_timer_sec);
+	if (spm_pcm_flags == SPM_S0_KICK_FALLBACK_FLAGS &&
+	    (spm_pcm_flags1 & SPM_LP3_REQUIRED_FLAGS1) !=
+	    SPM_LP3_REQUIRED_FLAGS1)
+		pr_warn("spm_psci: flags1=0x%08x misses LP3 mandatory bits 0x%08x; expect PCM assert 0xb1/0x3f\n",
+			spm_pcm_flags1, (u32)SPM_LP3_REQUIRED_FLAGS1);
+	mt6765_spm_install_wake_irqs();
+	pr_info("spm_psci: wake_src=0x%08x (EINT INTID %u, SPM0 INTID %u)\n",
+		mt6765_spm_get_wake_src(), BF61_GIC_INTID_EINT,
+		BF61_GIC_INTID_SPM0);
 	timer_val = spm_timer_sec ? spm_timer_sec * 32768U : PCM_TIMER_MAX;
 
 	/*
@@ -1024,6 +1120,17 @@ static int mt6765_spm_enter_spm(void)
 
 	mt6765_spm_snapshot_wake_status();
 	spm_last_wr = mt6765_spm_wr_name();
+
+	if (spm_last_assert_pc)
+		pr_err("PCM assert pc=0x%08x (%s) flags1=0x%08x rsv2=0x%08x r13=0x%08x r15=0x%08x timer=0x%08x pasr=0x%08x off26m=%u%%\n",
+		       spm_last_assert_pc,
+		       mt6765_spm_assert_name(spm_last_assert_pc),
+		       spm_pcm_flags1, spm_last_rsv2, spm_last_reg13,
+		       spm_last_reg15, spm_last_timer_out,
+		       spm_last_pasr_dpd0,
+		       spm_last_timer_out ?
+		       (u32)(100ULL * spm_last_pasr_dpd0 /
+			     spm_last_timer_out) : 0);
 
 	if (sspm_suspended)
 		mt6765_spm_sspm_resume();
@@ -1172,7 +1279,32 @@ static ssize_t wake_src_show(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	return sysfs_emit(buf, "0x%08x\n", mt6765_spm_get_wake_src());
 }
-static struct kobj_attribute wake_src_attr = __ATTR_RO(wake_src);
+
+static ssize_t wake_src_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	u32 val;
+	int ret = kstrtou32(buf, 0, &val);
+
+	if (ret)
+		return ret;
+
+	mt6765_spm_set_wake_src(val);
+	pr_info("wake_src set=0x%08x readback=0x%08x\n",
+		val, mt6765_spm_get_wake_src());
+	return count;
+}
+
+static struct kobj_attribute wake_src_attr = __ATTR_RW(wake_src);
+
+static ssize_t assert_name_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n",
+			  mt6765_spm_assert_name(spm_last_assert_pc));
+}
+
+static struct kobj_attribute assert_name_attr = __ATTR_RO(assert_name);
 
 static ssize_t regs_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 char *buf)
@@ -1264,7 +1396,7 @@ static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 			       spm_last_timer_out);
 
 	return sysfs_emit(buf,
-			  "mode=%s count=%lu ret=%d wr=%s assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu pre_pwr=0x%08x pasr=0x%08x off26m=%u%% r12_names=%s r12_ext_names=%s\n",
+			  "mode=%s count=%lu ret=%d wr=%s assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu pre_pwr=0x%08x pasr=0x%08x off26m=%u%% r12_names=%s r12_ext_names=%s assert_name=%s\n",
 			  mode,
 			  spm_sleep_count, spm_last_ret, spm_last_wr,
 			  spm_last_assert_pc,
@@ -1274,7 +1406,8 @@ static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 			  spm_last_reg13, spm_last_reg15, spm_last_timer_out,
 			  spm_last_wdt_out, spm_last_isr, spm_irq_count,
 			  spm_last_pre_wfi_pwr, spm_last_pasr_dpd0, off26m,
-			  wake_names, wake_ext_names);
+			  wake_names, wake_ext_names,
+			  mt6765_spm_assert_name(spm_last_assert_pc));
 }
 static struct kobj_attribute last_wake_attr = __ATTR_RO(last_wake);
 
@@ -1648,9 +1781,11 @@ static ssize_t timer_sec_store(struct kobject *kobj, struct kobj_attribute *attr
 	u32 val;
 	int ret = kstrtou32(buf, 0, &val);
 
-	if (ret || val > 3600)
+	if (ret || val > SPM_TIMER_MAX_SEC)
 		return -EINVAL;
 	spm_timer_sec = val;
+	pr_info("timer_sec=%u (stock default %u, max %u)\n",
+		val, SPM_DEFAULT_TIMER_SEC, SPM_TIMER_MAX_SEC);
 	return count;
 }
 static struct kobj_attribute timer_sec_attr = __ATTR_RW(timer_sec);
@@ -1724,6 +1859,7 @@ static struct kobj_attribute sspm_test_attr = __ATTR_WO(sspm_test);
 static struct attribute *mt6765_spm_attrs[] = {
 	&fw_status_attr.attr,
 	&last_wake_attr.attr,
+	&assert_name_attr.attr,
 	&pwr_status_attr.attr,
 	&wake_src_attr.attr,
 	&regs_attr.attr,
@@ -1834,13 +1970,8 @@ static int __init mt6765_spm_suspend_init(void)
 		pr_info("SPM ready: reg15=0x%08x\n", reg15);
 	}
 
-	if (st == 2) {
-		/* Hardware GIC INTIDs, not Linux virqs. */
-		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SET_WAKEUP_IRQ,
-			      BF61_GIC_INTID_EINT, 0, 0, 0, 0, 0, &res);
-		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SET_SPM_IRQ0,
-			      BF61_GIC_INTID_SPM0, 0, 0, 0, 0, 0, &res);
-	}
+	if (st == 2)
+		mt6765_spm_install_wake_irqs();
 
 	ret = mt6765_spm_irq_init();
 	if (ret)
