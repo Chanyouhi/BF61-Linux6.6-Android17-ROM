@@ -20,6 +20,7 @@
 #include <linux/bitops.h>
 #include <linux/console.h>
 #include <linux/cpu.h>
+#include <linux/cpu_pm.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -183,6 +184,8 @@
 static u32 spm_pcm_flags = SPM_S1_L0_FLAGS;
 static u32 spm_pcm_flags1 = SPM_S1_L0_FLAGS1;
 static int spm_s1_level;
+static u32 spm_psci_state = BF61_PSCI_SUSPEND_STATE;
+static bool spm_psci_cpu_pm = true;
 static u32 spm_timer_sec = 2U;
 static u32 spm_resource_req;
 static bool spm_use_psci_deep;
@@ -686,11 +689,16 @@ static void mt6765_spm_sspm_resume(void)
 	mt6765_spm_blackbox("sspm-resume-after");
 }
 
+static int mt6765_spm_cpu_pm_enter(u32 state, bool *cpu_pm, bool *cluster_pm);
+static void mt6765_spm_cpu_pm_exit(bool cpu_pm, bool cluster_pm);
+
 static int mt6765_spm_dry_run(int step)
 {
 	u32 timer_val = spm_timer_sec ? spm_timer_sec * 32768U : PCM_TIMER_MAX;
 	bool sspm_suspended = false;
 	bool irq_backed_up = false;
+	bool cpu_pm_entered = false;
+	bool cluster_pm_entered = false;
 	int ret = 0;
 
 	if (step < 1 || step > 6)
@@ -737,13 +745,22 @@ static int mt6765_spm_dry_run(int step)
 			      0, 0, 0, 0, 0, 0, &res);
 		mt6765_spm_blackbox("cmd3-after");
 	} else if (step == 6) {
+		u32 state = spm_psci_state;
 		u32 flags = spm_pcm_flags & ~SPM_FLAG_DIS_CPU_PDN;
 
-		pr_info("dry6: PSCI flags=0x%08x (DIS_CPU_PDN cleared)\n", flags);
+		pr_info("dry6: PSCI state=0x%08x flags=0x%08x (DIS_CPU_PDN cleared) cpu_pm=%d\n",
+			state, flags, spm_psci_cpu_pm);
 		mt6765_spm_suspend_args(flags, spm_pcm_flags1, timer_val);
+		ret = mt6765_spm_cpu_pm_enter(state, &cpu_pm_entered,
+					      &cluster_pm_entered);
+		if (ret) {
+			pr_err("dry6: cpu_pm_enter failed: %d\n", ret);
+			goto out_sspm;
+		}
 		mt6765_spm_blackbox("psci6-before");
-		ret = psci_cpu_suspend_enter(BF61_PSCI_SUSPEND_STATE);
+		ret = psci_cpu_suspend_enter(state);
 		mt6765_spm_blackbox("psci6-after");
+		mt6765_spm_cpu_pm_exit(cpu_pm_entered, cluster_pm_entered);
 	}
 
 	mt6765_spm_snapshot_wake_status();
@@ -760,6 +777,43 @@ out_wdt:
 	mt6765_spm_wdt_off();
 	pr_info("dry_step=%d done ret=%d\n", step, ret);
 	return ret;
+}
+
+static int mt6765_spm_cpu_pm_enter(u32 state, bool *cpu_pm, bool *cluster_pm)
+{
+	u32 level = (state >> 24) & 0x3;
+	int ret;
+
+	*cpu_pm = false;
+	*cluster_pm = false;
+
+	if (!spm_psci_cpu_pm)
+		return 0;
+
+	ret = cpu_pm_enter();
+	if (ret)
+		return ret;
+	*cpu_pm = true;
+
+	if (level >= 1) {
+		ret = cpu_cluster_pm_enter();
+		if (ret) {
+			cpu_pm_exit();
+			*cpu_pm = false;
+			return ret;
+		}
+		*cluster_pm = true;
+	}
+
+	return 0;
+}
+
+static void mt6765_spm_cpu_pm_exit(bool cpu_pm, bool cluster_pm)
+{
+	if (cluster_pm)
+		cpu_cluster_pm_exit();
+	if (cpu_pm)
+		cpu_pm_exit();
 }
 
 static int mt6765_spm_enter_cmd2(void)
@@ -864,7 +918,9 @@ out:
 static int mt6765_spm_enter_spm(void)
 {
 	bool sspm_suspended = false;
-	u32 timer_val, flags;
+	bool cpu_pm_entered = false;
+	bool cluster_pm_entered = false;
+	u32 timer_val, flags, state, level;
 	int ret;
 
 	if (!spm_ready)
@@ -874,6 +930,9 @@ static int mt6765_spm_enter_spm(void)
 		pr_info("dry_step=%d requested; skipping normal S1\n", spm_dry_step);
 		return mt6765_spm_dry_run(spm_dry_step);
 	}
+
+	state = spm_psci_state;
+	level = (state >> 24) & 0x3;
 
 	/*
 	 * CPU1..7 must really be SPMC-powered-off before BL31 triggers the
@@ -947,9 +1006,21 @@ static int mt6765_spm_enter_spm(void)
 	mt6765_spm_blackbox("pre-wfi-snapshot");
 	mt6765_spm_pre_wfi_snapshot();
 
+	pr_info("spm_psci: state=0x%08x level=%u cpu_pm=%d\n",
+		state, level, spm_psci_cpu_pm);
+
+	ret = mt6765_spm_cpu_pm_enter(state, &cpu_pm_entered,
+				      &cluster_pm_entered);
+	if (ret) {
+		pr_err("spm_psci: cpu_pm_enter failed: %d\n", ret);
+		goto out_irq;
+	}
+
 	mt6765_spm_blackbox("psci-before");
-	ret = psci_cpu_suspend_enter(BF61_PSCI_SUSPEND_STATE);
+	ret = psci_cpu_suspend_enter(state);
 	mt6765_spm_blackbox("psci-after");
+
+	mt6765_spm_cpu_pm_exit(cpu_pm_entered, cluster_pm_entered);
 
 	mt6765_spm_snapshot_wake_status();
 	spm_last_wr = mt6765_spm_wr_name();
@@ -1407,6 +1478,52 @@ static ssize_t use_bl31_irq_smc_store(struct kobject *kobj,
 static struct kobj_attribute use_bl31_irq_smc_attr =
 	__ATTR_RW(use_bl31_irq_smc);
 
+static ssize_t psci_state_show(struct kobject *kobj,
+			       struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "0x%08x\n", spm_psci_state);
+}
+
+static ssize_t psci_state_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	u32 val;
+	int ret = kstrtou32(buf, 0, &val);
+
+	if (ret)
+		return ret;
+
+	spm_psci_state = val;
+	pr_info("PSCI state=0x%08x level=%u\n", val, (val >> 24) & 0x3);
+	return count;
+}
+
+static struct kobj_attribute psci_state_attr = __ATTR_RW(psci_state);
+
+static ssize_t psci_cpu_pm_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", spm_psci_cpu_pm);
+}
+
+static ssize_t psci_cpu_pm_store(struct kobject *kobj,
+				 struct kobj_attribute *attr,
+				 const char *buf, size_t count)
+{
+	bool val;
+	int ret = kstrtobool(buf, &val);
+
+	if (ret)
+		return ret;
+
+	spm_psci_cpu_pm = val;
+	pr_info("psci_cpu_pm=%d (GICv3/CPU_PM wrap around PSCI)\n", val);
+	return count;
+}
+
+static struct kobj_attribute psci_cpu_pm_attr = __ATTR_RW(psci_cpu_pm);
+
 static ssize_t blackbox_show(struct kobject *kobj, struct kobj_attribute *attr,
 			     char *buf)
 {
@@ -1618,6 +1735,8 @@ static struct attribute *mt6765_spm_attrs[] = {
 	&timer_sec_attr.attr,
 	&dry_step_attr.attr,
 	&use_bl31_irq_smc_attr.attr,
+	&psci_state_attr.attr,
+	&psci_cpu_pm_attr.attr,
 	&blackbox_attr.attr,
 	&keep_toprgu_wdt_attr.attr,
 	&last_bb_attr.attr,
