@@ -152,22 +152,30 @@ static int mt6358_irq_set_wake(struct irq_data *data, unsigned int on)
 	if (on) {
 		if (!irqd->wake_count) {
 			ret = enable_irq_wake(chip->irq);
-			if (ret)
+			if (ret) {
 				dev_warn(chip->dev,
-					 "enable EINT%d wake failed: %d\n",
-					 chip->irq, ret);
-			else
+					 "mt6358-irq: EINT wake enable failed (irq=%d, hwirq=%lu, ret=%d)\n",
+					 chip->irq, data->hwirq, ret);
+			} else {
+				irqd->eint_wake_enabled = true;
 				dev_info(chip->dev,
-					 "PMIC hwirq %lu wake -> EINT%d\n",
-					 data->hwirq, chip->irq);
+					 "mt6358-irq: EINT wake enabled (irq=%d, hwirq=%lu, count=%u)\n",
+					 chip->irq, data->hwirq,
+					 irqd->wake_count + 1);
+			}
 		}
 		if (!ret)
 			irqd->wake_count++;
 	} else {
 		if (irqd->wake_count)
 			irqd->wake_count--;
-		if (!irqd->wake_count)
+		if (!irqd->wake_count && irqd->eint_wake_enabled) {
 			disable_irq_wake(chip->irq);
+			irqd->eint_wake_enabled = false;
+			dev_info(chip->dev,
+				 "mt6358-irq: EINT wake disabled (irq=%d)\n",
+				 chip->irq);
+		}
 	}
 	mutex_unlock(&chip->irqlock);
 

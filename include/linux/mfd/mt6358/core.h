@@ -24,6 +24,7 @@ struct pmic_irq_data {
 	bool *cache_hwirq;
 	const struct irq_top_t *pmic_ints;
 	unsigned int wake_count;
+	bool eint_wake_enabled;
 };
 
 enum mt6358_irq_top_status_shift {
