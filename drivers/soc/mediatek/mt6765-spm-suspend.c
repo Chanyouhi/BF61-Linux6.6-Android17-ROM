@@ -22,6 +22,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kobject.h>
+#include <linux/kstrtox.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/psci.h>
@@ -129,8 +130,11 @@ static u32 spm_last_debug_flag1;
 static u32 spm_last_event_reg;
 static u32 spm_last_isr;
 static u32 spm_last_assert_pc;
+static const char *spm_last_wr = "NONE";
 static int spm_last_ret;
 static unsigned long spm_sleep_count;
+
+extern bool mtk_psci_cluster_pdn_skip;
 
 static void __iomem *spm_base;
 static void __iomem *mcucfg_base;
@@ -228,6 +232,18 @@ static void mt6765_spm_snapshot_wake_status(void)
 	spm_last_pwr_sta2 = readl_relaxed(spm_base + SPM_PWR_STATUS_2ND);
 }
 
+static const char *mt6765_spm_wr_name(void)
+{
+	if (spm_last_assert_pc)
+		return "PCM_ASSERT";
+	if ((spm_last_rsv0 & (1U << 0)) &&
+	    (spm_last_wake_misc & (1U << 19)))
+		return "PCM_TIMER";
+	if (spm_last_rsv0)
+		return "WAKE_SRC";
+	return "NONE";
+}
+
 static int mt6765_spm_enter_hybrid(void)
 {
 	u32 ckdiv_saved = 0;
@@ -311,15 +327,17 @@ static int mt6765_spm_enter_spm(void)
 		      0, 0, 0, 0, 0, 0, &res);
 
 	mt6765_spm_snapshot_wake_status();
+	spm_last_wr = mt6765_spm_wr_name();
 	mt6765_spm_clear_irq();
 	mt6765_spm_pcm_wdt(false);
 
 	spm_last_ret = ret;
 	spm_sleep_count++;
-	pr_info("spm_psci exit #%lu ret=%d assert_pc=0x%08x wake=0x%08x ext=0x%08x rsv0=0x%08x rsv2=0x%08x timer=0x%08x wdt=0x%08x\n",
-		spm_sleep_count, ret, spm_last_assert_pc, spm_last_wake_sta,
-		spm_last_wake_ext_sta, spm_last_rsv0, spm_last_rsv2,
-		spm_last_timer_out, spm_last_wdt_out);
+	pr_info("spm_psci exit #%lu ret=%d wr=%s assert_pc=0x%08x wake=0x%08x ext=0x%08x rsv0=0x%08x rsv2=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x\n",
+		spm_sleep_count, ret, spm_last_wr, spm_last_assert_pc,
+		spm_last_wake_sta, spm_last_wake_ext_sta, spm_last_rsv0,
+		spm_last_rsv2, spm_last_timer_out, spm_last_wdt_out,
+		spm_last_isr);
 	return ret;
 }
 
@@ -354,6 +372,11 @@ static int mt6765_spm_begin(suspend_state_t state)
 	if (state != PM_SUSPEND_MEM)
 		return -EINVAL;
 
+	/*
+	 * All secondary CPUs are still online at ->begin(); the single-CPU
+	 * precondition is checked in ->enter() after suspend_enter() has
+	 * frozen them.  Here we only reject a firmware that is not ready.
+	 */
 	if (spm_use_psci_deep && (!spm_ready || mt6765_spm_fw_status() != 2))
 		return -EAGAIN;
 
@@ -449,9 +472,10 @@ static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 			      char *buf)
 {
 	return sysfs_emit(buf,
-			  "mode=%s count=%lu ret=%d assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu\n",
+			  "mode=%s count=%lu ret=%d wr=%s assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu\n",
 			  spm_use_psci_deep ? "spm_psci" : "hybrid",
-			  spm_sleep_count, spm_last_ret, spm_last_assert_pc,
+			  spm_sleep_count, spm_last_ret, spm_last_wr,
+			  spm_last_assert_pc,
 			  spm_last_pwr_sta, spm_last_pwr_sta2,
 			  spm_last_wake_sta, spm_last_wake_ext_sta,
 			  spm_last_wake_misc, spm_last_rsv0, spm_last_rsv2,
@@ -474,11 +498,19 @@ static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 	mutex_lock(&spm_mode_lock);
 	if (sysfs_streq(buf, "hybrid")) {
 		spm_use_psci_deep = false;
+		mtk_psci_cluster_pdn_skip = false;
 	} else if (sysfs_streq(buf, "spm_psci")) {
-		if (!spm_ready)
+		if (!spm_ready) {
 			ret = -EPERM;
-		else
+		} else {
 			spm_use_psci_deep = true;
+			/*
+			 * Keep the MTK C3 core/cluster power-down out of the
+			 * first true-SPM tests.  It can be re-enabled through
+			 * the psci_cluster_pdn_skip attribute.
+			 */
+			mtk_psci_cluster_pdn_skip = true;
+		}
 	} else {
 		ret = -EINVAL;
 	}
@@ -487,6 +519,28 @@ static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 	return ret ? ret : count;
 }
 static struct kobj_attribute mode_attr = __ATTR_RW(mode);
+
+static ssize_t psci_cluster_pdn_skip_show(struct kobject *kobj,
+					   struct kobj_attribute *attr,
+					   char *buf)
+{
+	return sysfs_emit(buf, "%d\n", mtk_psci_cluster_pdn_skip);
+}
+
+static ssize_t psci_cluster_pdn_skip_store(struct kobject *kobj,
+					    struct kobj_attribute *attr,
+					    const char *buf, size_t count)
+{
+	bool val;
+	int ret = kstrtobool(buf, &val);
+
+	if (ret)
+		return ret;
+	mtk_psci_cluster_pdn_skip = val;
+	return count;
+}
+static struct kobj_attribute psci_cluster_pdn_skip_attr =
+	__ATTR_RW(psci_cluster_pdn_skip);
 
 static ssize_t pcm_flags_show(struct kobject *kobj, struct kobj_attribute *attr,
 			      char *buf)
@@ -552,6 +606,7 @@ static struct attribute *mt6765_spm_attrs[] = {
 	&wake_src_attr.attr,
 	&regs_attr.attr,
 	&mode_attr.attr,
+	&psci_cluster_pdn_skip_attr.attr,
 	&pcm_flags_attr.attr,
 	&pcm_flags1_attr.attr,
 	&timer_sec_attr.attr,
@@ -635,10 +690,13 @@ static int __init mt6765_spm_suspend_init(void)
 		pr_warn("SPM IRQ0 unavailable: %d\n", ret);
 
 	/*
-	 * S0 installs the observation plane only.  S1 flips spm_ready after
-	 * the full enter sequence and its wake-status decode are reviewed.
+	 * True SPM is only reachable through the explicit mode attribute.
+	 * Hybrid remains the boot default, and a missing IRQ0 mapping or a
+	 * non-ready BL31 firmware keeps this gate closed.
 	 */
-	spm_ready = false;
+	spm_ready = (st == 2 && spm_irq > 0);
+	pr_info("true SPM gate: %s (fw=%lu irq=%d)\n",
+		spm_ready ? "ready" : "closed", st, spm_irq);
 
 	spm_kobj = kobject_create_and_add("mt6765_spm", kernel_kobj);
 	if (spm_kobj) {
