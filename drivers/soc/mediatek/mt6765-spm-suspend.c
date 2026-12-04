@@ -223,6 +223,7 @@ static u32 spm_last_pre_wfi_wdt;
 static bool spm_wdt_armed;
 static int spm_dry_step;
 static bool spm_blackbox;
+static bool use_bl31_irq_smc;
 static bool spm_console_suspend_saved = true;
 static char spm_last_bb[64] = "none";
 
@@ -624,6 +625,10 @@ static void mt6765_spm_irq_backup(void)
 	struct arm_smccc_res res;
 
 	mt6765_spm_blackbox("irq-backup-before");
+	if (!use_bl31_irq_smc) {
+		mt6765_spm_blackbox("irq-backup-skipped");
+		return;
+	}
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_BACKUP,
 		      0, 0, 0, 0, 0, 0, &res);
 	mt6765_spm_blackbox("irq-backup-after");
@@ -634,6 +639,10 @@ static void mt6765_spm_irq_restore(void)
 	struct arm_smccc_res res;
 
 	mt6765_spm_blackbox("irq-restore-before");
+	if (!use_bl31_irq_smc) {
+		mt6765_spm_blackbox("irq-restore-skipped");
+		return;
+	}
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_RESTORE,
 		      0, 0, 0, 0, 0, 0, &res);
 	mt6765_spm_blackbox("irq-restore-after");
@@ -677,6 +686,7 @@ static int mt6765_spm_dry_run(int step)
 {
 	u32 timer_val = spm_timer_sec ? spm_timer_sec * 32768U : PCM_TIMER_MAX;
 	bool sspm_suspended = false;
+	bool irq_backed_up = false;
 	int ret = 0;
 
 	if (step < 1 || step > 6)
@@ -689,9 +699,11 @@ static int mt6765_spm_dry_run(int step)
 	if (step == 1)
 		goto out_wdt;
 
-	mt6765_spm_irq_backup();
-	if (step == 2)
+	if (step == 2) {
+		mt6765_spm_irq_backup();
+		irq_backed_up = true;
 		goto out_irq;
+	}
 
 	ret = mt6765_spm_sspm_suspend();
 	if (ret)
@@ -736,7 +748,8 @@ out_sspm:
 	if (sspm_suspended)
 		mt6765_spm_sspm_resume();
 out_irq:
-	mt6765_spm_irq_restore();
+	if (irq_backed_up)
+		mt6765_spm_irq_restore();
 	mt6765_spm_clear_irq();
 out_wdt:
 	mt6765_spm_wdt_off();
@@ -1204,12 +1217,40 @@ static ssize_t dry_step_store(struct kobject *kobj, struct kobj_attribute *attr,
 		return -EINVAL;
 
 	spm_dry_step = step;
-	pr_info("dry_step=%d; blackbox=%d keep_toprgu=%d\n",
-		step, spm_blackbox, mtk_wdt_keep_on_suspend);
+	pr_info("dry_step=%d; blackbox=%d keep_toprgu=%d irq_smc=%d\n",
+		step, spm_blackbox, mtk_wdt_keep_on_suspend,
+		use_bl31_irq_smc);
 	return count;
 }
 
 static struct kobj_attribute dry_step_attr = __ATTR_RW(dry_step);
+
+static ssize_t use_bl31_irq_smc_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", use_bl31_irq_smc);
+}
+
+static ssize_t use_bl31_irq_smc_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	bool val;
+	int ret = kstrtobool(buf, &val);
+
+	if (ret)
+		return ret;
+
+	if (val)
+		pr_warn("use_bl31_irq_smc=1: cmd12/13 may lock the SoC; research only\n");
+	use_bl31_irq_smc = val;
+	pr_info("BL31 IRQ backup/restore SMC %s\n",
+		val ? "enabled" : "disabled");
+	return count;
+}
+
+static struct kobj_attribute use_bl31_irq_smc_attr =
+	__ATTR_RW(use_bl31_irq_smc);
 
 static ssize_t blackbox_show(struct kobject *kobj, struct kobj_attribute *attr,
 			     char *buf)
@@ -1421,6 +1462,7 @@ static struct attribute *mt6765_spm_attrs[] = {
 	&pcm_flags1_attr.attr,
 	&timer_sec_attr.attr,
 	&dry_step_attr.attr,
+	&use_bl31_irq_smc_attr.attr,
 	&blackbox_attr.attr,
 	&keep_toprgu_wdt_attr.attr,
 	&last_bb_attr.attr,
