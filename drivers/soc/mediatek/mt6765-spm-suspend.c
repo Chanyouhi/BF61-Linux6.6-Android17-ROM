@@ -33,6 +33,10 @@
 #define MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS  0xC2000221U
 #define MTK_SIP_KERNEL_SPM_IRQ0_HANDLER     0xC2000222U
 #define MTK_SIP_KERNEL_SPM_ARGS             0xC200022AU
+#define MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS 0xC200022BU
+
+#define SPM_PWR_CTRL_SUSPEND                0x11U
+#define PW_WAKE_SRC                         12U
 
 #define SPM_ARGS_SPMFW_IDX                  0U
 #define SPM_ARGS_PCM_WDT                    8U
@@ -71,12 +75,18 @@
 #define PCM_TIMER_OUT                       0x150
 #define PCM_WDT_OUT                         0x154
 #define SPM_IRQ_STA                         0x158
-#define SPM_PWR_STATUS                      0x180
-#define SPM_PWR_STATUS_2ND                  0x184
 #define SPM_WAKEUP_STA                      0x15C
 #define SPM_WAKEUP_EXT_STA                  0x160
+#define SUBSYS_IDLE_STA                     0x170
+#define SRC_REQ_STA                         0x17C
+#define SPM_PWR_STATUS                      0x180
+#define SPM_PWR_STATUS_2ND                  0x184
+#define SPM_WAKEUP_MISC                     0x41C
+#define SPM_EVENT_REG_STA                   0x424
+#define SPM_SW_DEBUG                        0x604
 #define SPM_SW_RSV_0                        0x608
 #define SPM_SW_RSV_2                        0x610
+#define WDT_LATCH_SPARE0_FIX                0x780
 
 #define PCM_WDT_TIMEOUT_SEC                 30U
 #define PCM_WDT_TIMEOUT                     (PCM_WDT_TIMEOUT_SEC * 32768U)
@@ -97,17 +107,27 @@ static u32 spm_timer_sec = 2U;
 static u32 spm_resource_req;
 static bool spm_use_psci_deep;
 static bool spm_ready;
+static int spm_irq = -1;
+static unsigned long spm_irq_count;
 static DEFINE_MUTEX(spm_mode_lock);
 
 static u32 spm_last_pwr_sta;
+static u32 spm_last_pwr_sta2;
 static u32 spm_last_wake_sta;
 static u32 spm_last_wake_ext_sta;
+static u32 spm_last_wake_misc;
 static u32 spm_last_rsv0;
 static u32 spm_last_rsv2;
 static u32 spm_last_reg13;
 static u32 spm_last_reg15;
 static u32 spm_last_timer_out;
 static u32 spm_last_wdt_out;
+static u32 spm_last_idle_sta;
+static u32 spm_last_req_sta;
+static u32 spm_last_debug_flag;
+static u32 spm_last_debug_flag1;
+static u32 spm_last_event_reg;
+static u32 spm_last_isr;
 static u32 spm_last_assert_pc;
 static int spm_last_ret;
 static unsigned long spm_sleep_count;
@@ -143,10 +163,44 @@ static void mt6765_spm_clear_irq(void)
 	if (!spm_base)
 		return;
 
+	/*
+	 * Never pass zero to 0xC2000222.  Zero is not a valid ISR bitmap and
+	 * would leave the SPM IRQ pending, causing an interrupt storm.
+	 */
 	isr = readl_relaxed(spm_base + SPM_IRQ_STA);
+	spm_last_isr = isr;
 	if (isr)
 		arm_smccc_smc(MTK_SIP_KERNEL_SPM_IRQ0_HANDLER,
 			      isr, 0, 0, 0, 0, 0, 0, &res);
+}
+
+static irqreturn_t mt6765_spm_irq_handler(int irq, void *data)
+{
+	struct arm_smccc_res res;
+	u32 isr;
+
+	if (!spm_base)
+		return IRQ_NONE;
+
+	isr = readl_relaxed(spm_base + SPM_IRQ_STA);
+	if (!isr)
+		return IRQ_NONE;
+
+	spm_last_isr = isr;
+	spm_irq_count++;
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_IRQ0_HANDLER,
+		      isr, 0, 0, 0, 0, 0, 0, &res);
+	return IRQ_HANDLED;
+}
+
+static u32 mt6765_spm_get_wake_src(void)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS,
+		      SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0,
+		      0, 0, 0, 0, &res);
+	return res.a0;
 }
 
 static void mt6765_spm_snapshot_wake_status(void)
@@ -159,11 +213,19 @@ static void mt6765_spm_snapshot_wake_status(void)
 	spm_last_rsv2 = readl_relaxed(spm_base + SPM_SW_RSV_2);
 	spm_last_wake_sta = readl_relaxed(spm_base + SPM_WAKEUP_STA);
 	spm_last_wake_ext_sta = readl_relaxed(spm_base + SPM_WAKEUP_EXT_STA);
+	spm_last_wake_misc = readl_relaxed(spm_base + SPM_WAKEUP_MISC);
 	spm_last_timer_out = readl_relaxed(spm_base + PCM_TIMER_OUT);
 	spm_last_wdt_out = readl_relaxed(spm_base + PCM_WDT_OUT);
 	spm_last_reg13 = readl_relaxed(spm_base + SPM_PCM_REG13_DATA);
 	spm_last_reg15 = readl_relaxed(spm_base + SPM_PCM_REG15_DATA);
+	spm_last_idle_sta = readl_relaxed(spm_base + SUBSYS_IDLE_STA);
+	spm_last_req_sta = readl_relaxed(spm_base + SRC_REQ_STA);
+	spm_last_debug_flag = readl_relaxed(spm_base + SPM_SW_DEBUG);
+	spm_last_debug_flag1 = readl_relaxed(spm_base + WDT_LATCH_SPARE0_FIX);
+	spm_last_event_reg = readl_relaxed(spm_base + SPM_EVENT_REG_STA);
+	spm_last_isr = readl_relaxed(spm_base + SPM_IRQ_STA);
 	spm_last_pwr_sta = readl_relaxed(spm_base + SPM_PWR_STATUS);
+	spm_last_pwr_sta2 = readl_relaxed(spm_base + SPM_PWR_STATUS_2ND);
 }
 
 static int mt6765_spm_enter_hybrid(void)
@@ -343,23 +405,58 @@ static ssize_t fw_status_show(struct kobject *kobj, struct kobj_attribute *attr,
 	u32 reg13 = spm_base ? readl_relaxed(spm_base + SPM_PCM_REG13_DATA) : 0;
 
 	return sysfs_emit(buf,
-			  "fw_status=%lu ready=%d pwr=0x%08x pwr2=0x%08x reg15=0x%08x reg13=0x%08x\n",
-			  mt6765_spm_fw_status(), spm_ready, pwr, pwr2,
-			  reg15, reg13);
+			  "fw_status=%lu ready=%d irq=%d irq_count=%lu pwr=0x%08x pwr2=0x%08x reg15=0x%08x reg13=0x%08x\n",
+			  mt6765_spm_fw_status(), spm_ready, spm_irq,
+			  spm_irq_count, pwr, pwr2, reg15, reg13);
 }
 static struct kobj_attribute fw_status_attr = __ATTR_RO(fw_status);
+
+static ssize_t pwr_status_show(struct kobject *kobj, struct kobj_attribute *attr,
+			       char *buf)
+{
+	u32 pwr = spm_base ? readl_relaxed(spm_base + SPM_PWR_STATUS) : 0;
+	u32 pwr2 = spm_base ? readl_relaxed(spm_base + SPM_PWR_STATUS_2ND) : 0;
+
+	return sysfs_emit(buf, "pwr_status=0x%08x pwr_status_2nd=0x%08x\n",
+			  pwr, pwr2);
+}
+static struct kobj_attribute pwr_status_attr = __ATTR_RO(pwr_status);
+
+static ssize_t wake_src_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	return sysfs_emit(buf, "0x%08x\n", mt6765_spm_get_wake_src());
+}
+static struct kobj_attribute wake_src_attr = __ATTR_RO(wake_src);
+
+static ssize_t regs_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	return sysfs_emit(buf,
+			  "irq_sta=0x%08x wake_sta=0x%08x wake_ext=0x%08x wake_misc=0x%08x r12=0x%08x r12_ext=0x%08x r13=0x%08x r15=0x%08x timer_out=0x%08x wdt_out=0x%08x assert_pc=0x%08x idle=0x%08x req=0x%08x dbg=0x%08x dbg1=0x%08x event=0x%08x pwr=0x%08x pwr2=0x%08x\n",
+			  spm_last_isr, spm_last_wake_sta, spm_last_wake_ext_sta,
+			  spm_last_wake_misc, spm_last_rsv0, spm_last_rsv2,
+			  spm_last_reg13, spm_last_reg15, spm_last_timer_out,
+			  spm_last_wdt_out, spm_last_assert_pc,
+			  spm_last_idle_sta, spm_last_req_sta,
+			  spm_last_debug_flag, spm_last_debug_flag1,
+			  spm_last_event_reg, spm_last_pwr_sta,
+			  spm_last_pwr_sta2);
+}
+static struct kobj_attribute regs_attr = __ATTR_RO(regs);
 
 static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 			      char *buf)
 {
 	return sysfs_emit(buf,
-			  "mode=%s count=%lu ret=%d assert_pc=0x%08x pwr=0x%08x wake=0x%08x ext=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x\n",
+			  "mode=%s count=%lu ret=%d assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu\n",
 			  spm_use_psci_deep ? "spm_psci" : "hybrid",
 			  spm_sleep_count, spm_last_ret, spm_last_assert_pc,
-			  spm_last_pwr_sta, spm_last_wake_sta,
-			  spm_last_wake_ext_sta, spm_last_rsv0, spm_last_rsv2,
+			  spm_last_pwr_sta, spm_last_pwr_sta2,
+			  spm_last_wake_sta, spm_last_wake_ext_sta,
+			  spm_last_wake_misc, spm_last_rsv0, spm_last_rsv2,
 			  spm_last_reg13, spm_last_reg15, spm_last_timer_out,
-			  spm_last_wdt_out);
+			  spm_last_wdt_out, spm_last_isr, spm_irq_count);
 }
 static struct kobj_attribute last_wake_attr = __ATTR_RO(last_wake);
 
@@ -451,6 +548,9 @@ static struct kobj_attribute timer_sec_attr = __ATTR_RW(timer_sec);
 static struct attribute *mt6765_spm_attrs[] = {
 	&fw_status_attr.attr,
 	&last_wake_attr.attr,
+	&pwr_status_attr.attr,
+	&wake_src_attr.attr,
+	&regs_attr.attr,
 	&mode_attr.attr,
 	&pcm_flags_attr.attr,
 	&pcm_flags1_attr.attr,
@@ -461,6 +561,39 @@ static struct attribute *mt6765_spm_attrs[] = {
 static const struct attribute_group mt6765_spm_attr_group = {
 	.attrs = mt6765_spm_attrs,
 };
+
+static int mt6765_spm_irq_init(void)
+{
+	struct device_node *np;
+	int irq;
+	int ret;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6765-sleep");
+	if (!np)
+		np = of_find_compatible_node(NULL, NULL, "mediatek,sleep");
+	if (!np) {
+		pr_warn("no SPM sleep node; true SPM disabled\n");
+		return -ENODEV;
+	}
+
+	irq = irq_of_parse_and_map(np, 0);
+	of_node_put(np);
+	if (!irq) {
+		pr_warn("no SPM IRQ0 mapping; true SPM disabled\n");
+		return -ENODEV;
+	}
+
+	ret = request_irq(irq, mt6765_spm_irq_handler,
+			  IRQF_TRIGGER_LOW | IRQF_NO_SUSPEND, "SPM", NULL);
+	if (ret) {
+		pr_warn("request_irq(%d) failed: %d\n", irq, ret);
+		return ret;
+	}
+
+	spm_irq = irq;
+	pr_info("SPM IRQ0 registered as virq %d\n", irq);
+	return 0;
+}
 
 static int __init mt6765_spm_suspend_init(void)
 {
@@ -497,10 +630,13 @@ static int __init mt6765_spm_suspend_init(void)
 			      BF61_GIC_INTID_SPM0, 0, 0, 0, 0, 0, &res);
 	}
 
+	ret = mt6765_spm_irq_init();
+	if (ret)
+		pr_warn("SPM IRQ0 unavailable: %d\n", ret);
+
 	/*
-	 * Wave 0 deliberately leaves spm_ready false because SPM IRQ0 is not
-	 * requested yet.  The Wave 1 S0 patch installs the IRQ handler and
-	 * then this becomes true only when BL31 reports fw_status == 2.
+	 * S0 installs the observation plane only.  S1 flips spm_ready after
+	 * the full enter sequence and its wake-status decode are reviewed.
 	 */
 	spm_ready = false;
 

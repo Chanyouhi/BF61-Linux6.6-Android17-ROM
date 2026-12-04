@@ -24,6 +24,20 @@
 		serial0 = &uart0;
 	};
 
+	/*
+	 * BF61 SPM observation node.  The stock 4.19 DTS uses the same
+	 * 0x10006000 window and GIC SPI 181.  The scpsys node already maps
+	 * this register block as a syscon; this node is deliberately separate
+	 * so the SPM driver can request IRQ0 without changing genpd bindings.
+	 */
+	sleep: sleep@10006000 {
+		compatible = "mediatek,mt6765-sleep", "mediatek,sleep";
+		reg = <0 0x10006000 0 0x1000>;
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 181 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
+
 	cpus {
 		idle-states {
 			entry-method = "psci";
