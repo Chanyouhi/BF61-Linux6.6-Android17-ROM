@@ -682,6 +682,12 @@ irqreturn_t musb_g_ep0_irq(struct musb *musb)
 		case MUSB_EP0_STAGE_RX:
 			musb->ep0_state = MUSB_EP0_STAGE_STATUSIN;
 			break;
+		case MUSB_EP0_STAGE_SETUP:
+		case MUSB_EP0_STAGE_IDLE:
+			musb->ep0_state = MUSB_EP0_STAGE_SETUP;
+			musb_dbg(musb, "SetupEnd in %s, resetting to setup",
+				 decode_ep0stage(musb->ep0_state));
+			break;
 		default:
 			ERR("SetupEnd came in a wrong ep0stage %s\n",
 			    decode_ep0stage(musb->ep0_state));

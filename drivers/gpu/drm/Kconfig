@@ -436,3 +436,10 @@ config DRM_LIB_RANDOM
 config DRM_PRIVACY_SCREEN
 	bool
 	default n
+
+config DRM_PVR_MT6765
+	tristate "PowerVR Rogue GE8320 GPU for MediaTek MT6765 (DDK 1.13)"
+	depends on DRM && ARCH_MEDIATEK
+	select SYNC_FILE
+	help
+	  Imagination PowerVR Rogue GE8320 (pvrsrvkm 1.13@5776728) for Famue BF61.

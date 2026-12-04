@@ -1399,4 +1399,10 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+config TOUCHSCREEN_AXS15260
+	tristate "AXS15260 I2C Touchscreen (Famue BF61)"
+	depends on I2C
+	help
+	  Say Y here to enable support for the AXS15260 5-point I2C touchscreen.
+
 endif

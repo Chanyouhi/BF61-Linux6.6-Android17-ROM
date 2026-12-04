@@ -180,13 +180,13 @@ static irqreturn_t mtk_musb_interrupt(int irq, void *dev_id)
 	l1_ints = musb_readl(musb->mregs, USB_L1INTS) &
 			musb_readl(musb->mregs, USB_L1INTM);
 
-	if (l1_ints & (TX_INT_STATUS | RX_INT_STATUS | USBCOM_INT_STATUS))
-		retval = generic_interrupt(irq, musb);
-
 #if defined(CONFIG_USB_INVENTRA_DMA)
 	if (l1_ints & DMA_INT_STATUS)
-		retval = dma_controller_irq(irq, musb->dma_controller);
+		retval |= dma_controller_irq(irq, musb->dma_controller);
 #endif
+
+	if (l1_ints & (TX_INT_STATUS | RX_INT_STATUS | USBCOM_INT_STATUS))
+		retval |= generic_interrupt(irq, musb);
 	return retval;
 }
 
@@ -346,9 +346,22 @@ static int mtk_musb_exit(struct musb *musb)
 	return 0;
 }
 
+static void mtk_musb_enable(struct musb *musb)
+{
+	musb_writew(musb->mregs, MUSB_TXTOGEN, MTK_TOGGLE_EN);
+	musb_writew(musb->mregs, MUSB_RXTOGEN, MTK_TOGGLE_EN);
+#if defined(CONFIG_USB_INVENTRA_DMA)
+	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
+		    DMA_INTR_STATUS_MSK | DMA_INTR_UNMASK_SET_MSK);
+#endif
+	musb_writel(musb->mregs, USB_L1INTM, TX_INT_STATUS | RX_INT_STATUS |
+		    USBCOM_INT_STATUS | DMA_INT_STATUS);
+}
+
 static const struct musb_platform_ops mtk_musb_ops = {
 	.quirks = MUSB_DMA_INVENTRA,
 	.init = mtk_musb_init,
+	.enable = mtk_musb_enable,
 	.get_toggle = mtk_musb_get_toggle,
 	.set_toggle = mtk_musb_set_toggle,
 	.exit = mtk_musb_exit,

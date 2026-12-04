@@ -14,6 +14,7 @@
 #include <linux/dma-mapping.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_aperture.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_generic.h>
@@ -649,6 +650,7 @@ static int mtk_drm_bind(struct device *dev)
 	if (ret < 0)
 		goto err_free;
 
+	drm_aperture_remove_framebuffers(&mtk_drm_driver);
 	ret = drm_dev_register(drm, 0);
 	if (ret < 0)
 		goto err_deinit;

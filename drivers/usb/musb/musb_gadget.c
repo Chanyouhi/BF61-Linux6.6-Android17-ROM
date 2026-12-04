@@ -547,6 +547,7 @@ static void rxstate(struct musb *musb, struct musb_request *req)
 		return;
 	}
 
+pio_again:
 	if (csr & MUSB_RXCSR_P_SENDSTALL) {
 		musb_dbg(musb, "%s stalling, RXCSR %04x",
 		    musb_ep->end_point.name, csr);
@@ -780,8 +781,24 @@ buffer_aint_mapped:
 
 	/* reach the end or short packet detected */
 	if (request->actual == request->length ||
-	    fifo_count < musb_ep->packet_sz)
+	    fifo_count < musb_ep->packet_sz) {
 		musb_g_giveback(musb_ep, request, 0);
+		musb_ep_select(musb->mregs, epnum);
+		req = musb_ep->desc ? next_request(musb_ep) : NULL;
+		if (!req)
+			return;
+		request = &req->request;
+	}
+
+	/* In PIO mode, drain back-to-back packets already in FIFO and avoid
+	 * losing an edge-cleared MUSB_INTRRX across giveback/next_request. */
+	if (!is_dma_capable() || !musb_ep->dma) {
+		csr = musb_readw(epio, MUSB_RXCSR);
+		if (csr & MUSB_RXCSR_RXPKTRDY) {
+			fifo_count = musb_ep->packet_sz;
+			goto pio_again;
+		}
+	}
 }
 
 /*
@@ -874,8 +891,7 @@ void musb_g_rx(struct musb *musb, u8 epnum)
  			 * there is Rx packet in FIFO.
  			 **/
 			csr = musb_readw(epio, MUSB_RXCSR);
-			if ((csr & MUSB_RXCSR_RXPKTRDY) &&
-				hw_ep->rx_double_buffered)
+			if (csr & MUSB_RXCSR_RXPKTRDY)
 				goto exit;
 			return;
 		}
@@ -1170,19 +1186,12 @@ struct free_record {
  */
 void musb_ep_restart(struct musb *musb, struct musb_request *req)
 {
-	u16 csr;
-	void __iomem *epio = req->ep->hw_ep->regs;
-
 	trace_musb_req_start(req);
 	musb_ep_select(musb->mregs, req->epnum);
-	if (req->tx) {
+	if (req->tx)
 		txstate(musb, req);
-	} else {
-		csr = musb_readw(epio, MUSB_RXCSR);
-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
-		musb_writew(epio, MUSB_RXCSR, csr);
-		musb_writew(epio, MUSB_RXCSR, csr);
-	}
+	else
+		rxstate(musb, req);
 }
 
 static int musb_ep_restart_resume_work(struct musb *musb, void *data)

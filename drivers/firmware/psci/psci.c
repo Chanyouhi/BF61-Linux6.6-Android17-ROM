@@ -527,15 +527,10 @@ static void __init psci_init_system_reset2(void)
 
 static void __init psci_init_system_suspend(void)
 {
-	int ret;
-
-	if (!IS_ENABLED(CONFIG_SUSPEND))
-		return;
-
-	ret = psci_features(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND));
-
-	if (ret != PSCI_RET_NOT_SUPPORTED)
-		suspend_set_ops(&psci_suspend_ops);
+	/* BF61: disable PSCI SYSTEM_SUSPEND (deep) since MT6765 SPM wakeup
+	 * is not wired on mainline 6.6; keep s2idle where MT6357 PWRKEY wakes cleanly.
+	 */
+	pr_info("psci: skipping SYSTEM_SUSPEND ops on BF61 (using s2idle)\n");
 }
 
 static void __init psci_init_cpu_suspend(void)

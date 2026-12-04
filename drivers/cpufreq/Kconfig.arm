@@ -286,3 +286,10 @@ config ARM_PXA2xx_CPUFREQ
 	  This add the CPUFreq driver support for Intel PXA2xx SOCs.
 
 	  If in doubt, say N.
+
+config ARM_MT6765_CPUFREQ
+	bool "MediaTek MT6765/MT6762 2-cluster CPUFreq support"
+	depends on ARCH_MEDIATEK && REGULATOR
+	default y
+	help
+	  2-cluster ARMPLL/ARMPLL_L + shared VPROC/VSRAM CPUFreq driver for MT6765/MT6762.

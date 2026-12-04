@@ -669,3 +669,9 @@ config DM_AUDIT
 	  particular device-mapper targets, especially the integrity target.
 
 endif # MD
+
+config DM_DEFAULT_KEY
+	tristate "Default key target support (Android metadata encryption)"
+	depends on BLK_DEV_DM && BLK_INLINE_ENCRYPTION
+	help
+	  Android metadata encryption dm-default-key target using blk-crypto.

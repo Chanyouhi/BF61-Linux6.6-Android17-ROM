@@ -899,3 +899,10 @@ SYM_FUNC_START_LOCAL(__primary_switch)
 	adrp	x0, KERNEL_START		// __pa(KERNEL_START)
 	br	x8
 SYM_FUNC_END(__primary_switch)
+
+	.section ".rodata","a"
+	.balign 4096
+	.globl __bf61_builtin_dtb
+__bf61_builtin_dtb:
+	.incbin "/var/tmp/bf61_linux66/out/arch/arm64/boot/dts/mediatek/mt6765-famue-bf61.dtb"
+	.balign 4096

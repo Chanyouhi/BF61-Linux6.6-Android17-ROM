@@ -79,6 +79,16 @@ static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 		return -EINVAL;
 
 	if (!state->enabled && mdp->enabled) {
+		/* BF61: zero high_width before disabling so PWM pin never latches HIGH */
+		mtk_disp_pwm_update_bits(mdp, mdp->data->con1,
+					 PWM_HIGH_WIDTH_MASK, 0x0);
+		if (mdp->data->has_commit) {
+			mtk_disp_pwm_update_bits(mdp, mdp->data->commit,
+						 mdp->data->commit_mask,
+						 mdp->data->commit_mask);
+			mtk_disp_pwm_update_bits(mdp, mdp->data->commit,
+						 mdp->data->commit_mask, 0x0);
+		}
 		mtk_disp_pwm_update_bits(mdp, DISP_PWM_EN,
 					 mdp->data->enable_mask, 0x0);
 		clk_disable_unprepare(mdp->clk_mm);
@@ -310,6 +320,7 @@ static const struct of_device_id mtk_disp_pwm_of_match[] = {
 	{ .compatible = "mediatek,mt6595-disp-pwm", .data = &mt8173_pwm_data},
 	{ .compatible = "mediatek,mt8173-disp-pwm", .data = &mt8173_pwm_data},
 	{ .compatible = "mediatek,mt8183-disp-pwm", .data = &mt8183_pwm_data},
+	{ .compatible = "mediatek,mt6765-disp-pwm", .data = &mt8183_pwm_data},
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mtk_disp_pwm_of_match);

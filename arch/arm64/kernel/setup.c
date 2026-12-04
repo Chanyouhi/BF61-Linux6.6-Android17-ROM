@@ -27,6 +27,7 @@
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
 #include <linux/sched/task.h>
@@ -35,6 +36,7 @@
 
 #include <asm/acpi.h>
 #include <asm/fixmap.h>
+#include <asm/early_ioremap.h>
 #include <asm/cpu.h>
 #include <asm/cputype.h>
 #include <asm/daifflags.h>
@@ -173,26 +175,85 @@ void __init *get_early_fdt_ptr(void)
 	return early_fdt_ptr;
 }
 
+extern u8 __bf61_builtin_dtb[];
+static u8 bf61_patched_dtb[131072] __aligned(4096);
+static char bf61_merged_cmdline[2048] __initdata;
+
+static void __init bf61_merge_lk_chosen(void)
+{
+	int lk_chosen, dst_chosen, len;
+	void *lk_virt = early_fdt_ptr;
+	const void *prop;
+	const char *lk_args;
+
+	if (fdt_open_into(__bf61_builtin_dtb, bf61_patched_dtb, sizeof(bf61_patched_dtb)) != 0)
+		return;
+
+	dst_chosen = fdt_path_offset(bf61_patched_dtb, "/chosen");
+	if (dst_chosen < 0)
+		goto pack;
+
+	if (!lk_virt || fdt_check_header(lk_virt) != 0)
+		goto pack;
+
+	lk_chosen = fdt_path_offset(lk_virt, "/chosen");
+	if (lk_chosen < 0)
+		goto pack;
+
+	/* Dynamically inherit exact ramdisk bounds from LK (works with ANY Android/Magisk/Recovery ramdisk!) */
+	prop = fdt_getprop(lk_virt, lk_chosen, "linux,initrd-start", &len);
+	if (prop && (len == 4 || len == 8))
+		fdt_setprop(bf61_patched_dtb, dst_chosen, "linux,initrd-start", prop, len);
+
+	prop = fdt_getprop(lk_virt, lk_chosen, "linux,initrd-end", &len);
+	if (prop && (len == 4 || len == 8))
+		fdt_setprop(bf61_patched_dtb, dst_chosen, "linux,initrd-end", prop, len);
+
+	/* Inherit LK Android cmdline (slot_suffix, serialno, vbmeta, force_normal_boot, boot_devices) */
+	lk_args = fdt_getprop(lk_virt, lk_chosen, "bootargs", &len);
+	if (lk_args && len > 1 && strstr(lk_args, "androidboot.")) {
+		static const char *const bad_toks[] = {
+			"swiotlb=noforce", "slub_debug=OFZPU", "page_owner=on", "vmalloc=400M", NULL
+		};
+		int ti;
+
+		strscpy(bf61_merged_cmdline, lk_args, sizeof(bf61_merged_cmdline));
+		for (ti = 0; bad_toks[ti]; ti++) {
+			char *hit;
+			size_t tlen = strlen(bad_toks[ti]);
+			while ((hit = strstr(bf61_merged_cmdline, bad_toks[ti])) != NULL)
+				memset(hit, ' ', tlen);
+		}
+		strlcat(bf61_merged_cmdline,
+			" loglevel=6 clk_ignore_unused pd_ignore_unused enforcing=0 androidboot.selinux=permissive firmware_class.path=/vendor/firmware",
+			sizeof(bf61_merged_cmdline));
+		fdt_setprop_string(bf61_patched_dtb, dst_chosen, "bootargs", bf61_merged_cmdline);
+	}
+
+pack:
+	fdt_pack(bf61_patched_dtb);
+	early_fdt_ptr = bf61_patched_dtb;
+}
+
 asmlinkage void __init early_fdt_map(u64 dt_phys)
 {
 	int fdt_size;
 
 	early_fixmap_init();
-	early_fdt_ptr = fixmap_remap_fdt(dt_phys, &fdt_size, PAGE_KERNEL);
+	early_fdt_ptr = fixmap_remap_fdt(dt_phys, &fdt_size, PAGE_KERNEL_RO);
 }
 
 static void __init setup_machine_fdt(phys_addr_t dt_phys)
 {
-	int size;
-	void *dt_virt = fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL);
+	void *dt_virt;
 	const char *name;
 
-	if (dt_virt)
-		memblock_reserve(dt_phys, size);
+	bf61_merge_lk_chosen();
+	dt_virt = bf61_patched_dtb;
+	dt_phys = __pa_symbol(bf61_patched_dtb);
 
 	/*
-	 * dt_virt is a fixmap address, hence __pa(dt_virt) can't be used.
-	 * Pass dt_phys directly.
+	 * bf61_patched_dtb resides in kernel .bss (already mapped & reserved).
 	 */
 	if (!early_init_dt_scan(dt_virt, dt_phys)) {
 		pr_crit("\n"
@@ -211,7 +272,7 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 	}
 
 	/* Early fixups are done, map the FDT as read-only now */
-	fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
+	/* bf61_patched_dtb is already permanently mapped in kernel .bss */
 
 	name = of_flat_dt_get_machine_name();
 	if (!name)

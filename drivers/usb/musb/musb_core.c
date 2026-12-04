@@ -2813,6 +2813,20 @@ static int musb_suspend(struct device *dev)
 		return ret;
 	}
 
+	cancel_delayed_work_sync(&musb->gadget_work);
+
+	spin_lock_irqsave(&musb->lock, flags);
+	if (is_peripheral_active(musb) && musb->softconnect) {
+		u8 power = musb_readb(musb->mregs, MUSB_POWER);
+
+		power &= ~MUSB_POWER_SOFTCONN;
+		musb_writeb(musb->mregs, MUSB_POWER, power);
+		musb_g_disconnect(musb);
+	}
+	spin_unlock_irqrestore(&musb->lock, flags);
+	if (is_peripheral_active(musb) && musb->softconnect)
+		mdelay(10);
+
 	musb_platform_disable(musb);
 	musb_disable_interrupts(musb);
 
@@ -2829,9 +2843,7 @@ static int musb_suspend(struct device *dev)
 	spin_lock_irqsave(&musb->lock, flags);
 
 	if (is_peripheral_active(musb)) {
-		/* FIXME force disconnect unless we know USB will wake
-		 * the system up quickly enough to respond ...
-		 */
+		/* Cleanly disconnected above before muting interrupts */
 	} else if (is_host_active(musb)) {
 		/* we know all the children are suspended; sometimes
 		 * they will even be wakeup-enabled.
@@ -2884,6 +2896,8 @@ static int musb_resume(struct device *dev)
 	if (error)
 		dev_err(musb->controller, "resume work failed with %i\n",
 			error);
+	if (musb->gadget_driver && musb->softconnect)
+		schedule_delayed_work(&musb->gadget_work, msecs_to_jiffies(50));
 	spin_unlock_irqrestore(&musb->lock, flags);
 
 	pm_runtime_mark_last_busy(dev);

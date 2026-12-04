@@ -13,6 +13,8 @@
 #include <linux/regmap.h>
 #include <linux/types.h>
 #include <linux/usb/phy.h>
+#include <linux/of_platform.h>
+#include <linux/mfd/mt6397/core.h>
 #include <linux/device.h>
 #include <linux/moduleparam.h>
 #include <linux/slab.h>
@@ -239,6 +241,7 @@ struct bq256xx_device {
 	struct usb_phy *usb3_phy;
 	struct notifier_block usb_nb;
 	struct work_struct usb_work;
+	struct delayed_work poll_work;
 	unsigned long usb_event;
 
 	char model_name[I2C_NAME_SIZE];
@@ -388,6 +391,8 @@ static void bq256xx_usb_work(struct work_struct *data)
 		break;
 	case USB_EVENT_NONE:
 		power_supply_changed(bq->charger);
+		if (bq->battery)
+			power_supply_changed(bq->battery);
 		break;
 	default:
 		dev_err(bq->dev, "Error switching to charger mode.\n");
@@ -906,6 +911,7 @@ static void bq256xx_charger_reset(void *data)
 	if (!IS_ERR_OR_NULL(bq->usb3_phy))
 		usb_unregister_notifier(bq->usb3_phy, &bq->usb_nb);
 
+	cancel_delayed_work_sync(&bq->poll_work);
 	cancel_work_sync(&bq->usb_work);
 }
 
@@ -970,13 +976,185 @@ static int bq256xx_set_charger_property(struct power_supply *psy,
 }
 
 
+#define BF61_MT6357_AUXADC_ADC0  0x1088
+#define BF61_MT6357_AUXADC_RQST0 0x110e
+
+static struct regmap *bf61_get_pmic_regmap(struct device *dev)
+{
+	static struct regmap *cached_map;
+	struct device_node *np;
+	struct platform_device *pdev;
+	struct mt6397_chip *chip;
+
+	if (cached_map)
+		return cached_map;
+
+	np = of_parse_phandle(dev->of_node, "pmic", 0);
+	if (!np)
+		return NULL;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return NULL;
+	chip = platform_get_drvdata(pdev);
+	if (chip && chip->regmap)
+		cached_map = chip->regmap;
+	platform_device_put(pdev);
+	return cached_map;
+}
+
+static int bf61_read_vbat_uv(struct device *dev)
+{
+	struct regmap *pmic = bf61_get_pmic_regmap(dev);
+	unsigned int raw = 0;
+	int ret;
+
+	if (!pmic)
+		return -ENODEV;
+
+	/* Trigger BATADC channel 0 conversion (128x avg, 15-bit, ratio 3:1, Vref 1800mV) */
+	regmap_write(pmic, BF61_MT6357_AUXADC_RQST0, BIT(0));
+	ret = regmap_read_poll_timeout(pmic, BF61_MT6357_AUXADC_ADC0, raw,
+				       raw & BIT(15), 200, 20000);
+	if (ret && !(raw & BIT(15)))
+		return -ETIMEDOUT;
+
+	return (int)(((u64)(raw & 0x7fff) * 1800ULL * 3ULL * 1000ULL) >> 15);
+}
+
+/* Exact BF61 factory capacity learned by stock 4.19 mtk_gauge/fuelgauged (99% = 2916 mAh -> 2946 mAh) */
+#define BF61_BATT_FULL_DESIGN_UAH  2946000
+
+static int bf61_read_vbat_filtered_uv(struct device *dev, bool charging)
+{
+	static int s_vbat_ema_uv;
+	static int s_last_chg = -1;
+	int raw_uv = bf61_read_vbat_uv(dev);
+
+	if (raw_uv <= 2500000 || raw_uv >= 5000000)
+		return s_vbat_ema_uv > 0 ? s_vbat_ema_uv : raw_uv;
+
+	if (s_vbat_ema_uv <= 0 || s_last_chg != (int)charging) {
+		s_vbat_ema_uv = raw_uv;
+		s_last_chg = (int)charging;
+	} else {
+		/* 7/8 EMA smoothing eliminates transient CPU/Wi-Fi load sag jitter */
+		s_vbat_ema_uv = (s_vbat_ema_uv * 7 + raw_uv) / 8;
+	}
+	return s_vbat_ema_uv;
+}
+
+static int bf61_vbat_to_capacity(int vbat_uv, bool charging, bool full)
+{
+	/* Exact BF61 factory battery0_profile_t0 OCV-SOC table from stock 4.19 DTS */
+	static const struct { int uv; int pct; } ocv[] = {
+		{ 4193000, 100 }, { 4084000, 95 }, { 4022200, 90 },
+		{ 3966800,  85 }, { 3911700, 80 }, { 3858600, 75 },
+		{ 3808800,  70 }, { 3764300, 65 }, { 3721100, 60 },
+		{ 3683100,  55 }, { 3651400, 50 }, { 3627600, 45 },
+		{ 3609000,  40 }, { 3592300, 35 }, { 3576800, 30 },
+		{ 3560300,  25 }, { 3539400, 20 }, { 3512200, 15 },
+		{ 3475600,  10 }, { 3422500,  5 }, { 3340000,  0 },
+	};
+	int i, adj = vbat_uv;
+
+	if (full)
+		return 100;
+	if (charging)
+		adj -= 60000; /* 60mV IR rise compensation under 500mA charge current */
+	if (adj >= ocv[0].uv)
+		return 100;
+	for (i = 0; i < (int)ARRAY_SIZE(ocv) - 1; i++) {
+		if (adj >= ocv[i + 1].uv) {
+			int dv = ocv[i].uv - ocv[i + 1].uv;
+			int dp = ocv[i].pct - ocv[i + 1].pct;
+			return ocv[i + 1].pct + ((adj - ocv[i + 1].uv) * dp) / dv;
+		}
+	}
+	return 1;
+}
+
 static int bq256xx_get_battery_property(struct power_supply *psy,
 				enum power_supply_property psp,
 				union power_supply_propval *val)
 {
 	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
+	struct bq256xx_state state;
+	int ret = 0, vbat_uv, cap;
+	bool charging, full;
+
+	mutex_lock(&bq->lock);
+	ret = bq256xx_get_state(bq, &state);
+	mutex_unlock(&bq->lock);
+	if (ret)
+		memset(&state, 0, sizeof(state));
+
+	full = (state.chrg_stat == BQ256XX_CHRG_STAT_CHRG_TERM);
+	charging = (state.chrg_stat == BQ256XX_CHRG_STAT_PRECHRGING ||
+		    state.chrg_stat == BQ256XX_CHRG_STAT_FAST_CHRGING);
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_STATUS:
+		if (state.vbus_stat == BQ256XX_VBUS_STAT_NO_INPUT ||
+		    state.vbus_stat == BQ256XX_VBUS_STAT_USB_OTG)
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else if (full)
+			val->intval = POWER_SUPPLY_STATUS_FULL;
+		else if (charging)
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		else
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		break;
+
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = 1;
+		break;
+
+	case POWER_SUPPLY_PROP_HEALTH:
+		val->intval = POWER_SUPPLY_HEALTH_GOOD;
+		break;
+
+	case POWER_SUPPLY_PROP_TECHNOLOGY:
+		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+		break;
+
+	case POWER_SUPPLY_PROP_CAPACITY:
+		vbat_uv = bf61_read_vbat_filtered_uv(bq->dev, charging);
+		if (vbat_uv > 2500000 && vbat_uv < 5000000)
+			val->intval = bf61_vbat_to_capacity(vbat_uv, charging, full);
+		else
+			val->intval = full ? 100 : (charging ? 85 : 80);
+		break;
+
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		vbat_uv = bf61_read_vbat_filtered_uv(bq->dev, charging);
+		if (vbat_uv > 2500000 && vbat_uv < 5000000)
+			val->intval = vbat_uv;
+		else
+			val->intval = full ? 4193000 : 4000000;
+		break;
+
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		val->intval = (state.chrg_stat == BQ256XX_CHRG_STAT_FAST_CHRGING) ? 500000 : 0;
+		break;
+
+	case POWER_SUPPLY_PROP_TEMP:
+		val->intval = 260;
+		break;
+
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = BF61_BATT_FULL_DESIGN_UAH;
+		break;
+
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		vbat_uv = bf61_read_vbat_filtered_uv(bq->dev, charging);
+		cap = (vbat_uv > 2500000 && vbat_uv < 5000000)
+		      ? bf61_vbat_to_capacity(vbat_uv, charging, full)
+		      : (full ? 100 : 85);
+		val->intval = (cap * BF61_BATT_FULL_DESIGN_UAH) / 100;
+		break;
+
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		val->intval = bq->init_data.ichg_max;
 		break;
@@ -1207,9 +1385,32 @@ static irqreturn_t bq256xx_irq_handler_thread(int irq, void *private)
 	mutex_unlock(&bq->lock);
 
 	power_supply_changed(bq->charger);
+	if (!IS_ERR_OR_NULL(bq->battery))
+		power_supply_changed(bq->battery);
 
 irq_out:
 	return IRQ_HANDLED;
+}
+
+static void bq256xx_poll_work(struct work_struct *work)
+{
+	struct bq256xx_device *bq =
+		container_of(work, struct bq256xx_device, poll_work.work);
+	struct bq256xx_state state;
+	int ret;
+
+	ret = bq256xx_get_state(bq, &state);
+	if (!ret && bq256xx_state_changed(bq, &state)) {
+		mutex_lock(&bq->lock);
+		bq->state = state;
+		mutex_unlock(&bq->lock);
+
+		power_supply_changed(bq->charger);
+		if (!IS_ERR_OR_NULL(bq->battery))
+			power_supply_changed(bq->battery);
+	}
+
+	queue_delayed_work(system_power_efficient_wq, &bq->poll_work, 2 * HZ);
 }
 
 static enum power_supply_property bq256xx_power_supply_props[] = {
@@ -1229,6 +1430,17 @@ static enum power_supply_property bq256xx_power_supply_props[] = {
 };
 
 static enum power_supply_property bq256xx_battery_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 };
@@ -1730,6 +1942,7 @@ static int bq256xx_probe(struct i2c_client *client)
 	}
 
 	INIT_WORK(&bq->usb_work, bq256xx_usb_work);
+	INIT_DELAYED_WORK(&bq->poll_work, bq256xx_poll_work);
 	bq->usb_nb.notifier_call = bq256xx_usb_notifier;
 
 	/* OTG reporting */
@@ -1771,6 +1984,17 @@ static int bq256xx_probe(struct i2c_client *client)
 		return ret;
 	}
 
+	if (!client->irq) {
+		struct bq256xx_state init_state;
+
+		if (!bq256xx_get_state(bq, &init_state)) {
+			mutex_lock(&bq->lock);
+			bq->state = init_state;
+			mutex_unlock(&bq->lock);
+		}
+		queue_delayed_work(system_power_efficient_wq, &bq->poll_work, 2 * HZ);
+	}
+
 	return ret;
 }
 
@@ -1810,11 +2034,33 @@ static const struct acpi_device_id bq256xx_acpi_match[] = {
 };
 MODULE_DEVICE_TABLE(acpi, bq256xx_acpi_match);
 
+static int bq256xx_suspend(struct device *dev)
+{
+	struct bq256xx_device *bq = dev_get_drvdata(dev);
+
+	if (bq && !bq->client->irq)
+		cancel_delayed_work_sync(&bq->poll_work);
+	return 0;
+}
+
+static int bq256xx_resume(struct device *dev)
+{
+	struct bq256xx_device *bq = dev_get_drvdata(dev);
+
+	if (bq && !bq->client->irq)
+		queue_delayed_work(system_power_efficient_wq, &bq->poll_work,
+				   msecs_to_jiffies(250));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(bq256xx_pm_ops, bq256xx_suspend, bq256xx_resume);
+
 static struct i2c_driver bq256xx_driver = {
 	.driver = {
 		.name = "bq256xx-charger",
 		.of_match_table = bq256xx_of_match,
 		.acpi_match_table = bq256xx_acpi_match,
+		.pm = pm_sleep_ptr(&bq256xx_pm_ops),
 	},
 	.probe = bq256xx_probe,
 	.id_table = bq256xx_i2c_ids,

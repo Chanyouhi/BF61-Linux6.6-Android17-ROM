@@ -320,7 +320,7 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
 	struct cpuidle_driver *drv;
 	struct device_node *cpu_node;
 	const char *enable_method;
-	int ret = 0;
+	int ret = 0, i;
 
 	cpu_node = of_cpu_device_node_get(cpu);
 	if (!cpu_node)
@@ -376,6 +376,10 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
 		pr_err("CPU %d failed to PSCI idle\n", cpu);
 		return ret;
 	}
+
+	/* BF61_SAFE_CPUIDLE_DEFAULT_OFF: boot with WFI only, test MCDI live via sysfs */
+	for (i = 1; i < drv->state_count; i++)
+		drv->states[i].flags |= CPUIDLE_FLAG_OFF;
 
 	ret = cpuidle_register(drv, NULL);
 	if (ret)

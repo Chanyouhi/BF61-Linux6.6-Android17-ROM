@@ -7,6 +7,7 @@
 #include <linux/nls.h>
 #include <linux/usb/composite.h>
 #include <linux/usb/gadget_configfs.h>
+#include <linux/usb/typec.h>
 #include <linux/usb/webusb.h>
 #include "configfs.h"
 #include "u_f.h"
@@ -253,6 +254,8 @@ static ssize_t gadget_dev_desc_UDC_show(struct config_item *item, char *page)
 	return ret;
 }
 
+static void bf61_usb_notify_state(bool connected, bool configured);
+
 static int unregister_gadget(struct gadget_info *gi)
 {
 	int ret;
@@ -263,6 +266,7 @@ static int unregister_gadget(struct gadget_info *gi)
 	ret = usb_gadget_unregister_driver(&gi->composite.gadget_driver);
 	if (ret)
 		return ret;
+	bf61_usb_notify_state(false, false);
 	kfree(gi->composite.gadget_driver.udc_name);
 	gi->composite.gadget_driver.udc_name = NULL;
 	return 0;
@@ -286,7 +290,12 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 
 	mutex_lock(&gi->lock);
 
-	if (!strlen(name)) {
+	if (!strlen(name) || !strcmp(name, "none")) {
+		if (!gi->composite.gadget_driver.udc_name) {
+			kfree(name);
+			mutex_unlock(&gi->lock);
+			return len;
+		}
 		ret = unregister_gadget(gi);
 		if (ret)
 			goto err;
@@ -1852,6 +1861,193 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
 
+/* BF61 Android android_usb uevent support */
+/* BF61 Type-C port0 bridge */
+static struct class *bf61_android_usb_class;
+static struct device *bf61_android_usb_dev;
+static struct typec_port *bf61_typec_port;
+static struct typec_partner *bf61_typec_partner;
+static DEFINE_MUTEX(bf61_typec_lock);
+static DEFINE_SPINLOCK(bf61_usb_state_lock);
+static bool bf61_usb_connected;
+static bool bf61_usb_configured;
+static bool bf61_usb_sw_connected;
+static bool bf61_usb_sw_configured;
+
+static void bf61_typec_partner_off_fn(struct work_struct *work)
+{
+	unsigned long flags;
+	bool conn;
+
+	spin_lock_irqsave(&bf61_usb_state_lock, flags);
+	conn = bf61_usb_connected;
+	spin_unlock_irqrestore(&bf61_usb_state_lock, flags);
+
+	if (conn)
+		return;
+
+	mutex_lock(&bf61_typec_lock);
+	if (bf61_typec_partner) {
+		typec_unregister_partner(bf61_typec_partner);
+		bf61_typec_partner = NULL;
+	}
+	mutex_unlock(&bf61_typec_lock);
+}
+
+static DECLARE_DELAYED_WORK(bf61_typec_off_work, bf61_typec_partner_off_fn);
+
+static void bf61_android_usb_work_fn(struct work_struct *data)
+{
+	char *disconnected[2] = { "USB_STATE=DISCONNECTED", NULL };
+	char *connected[2]    = { "USB_STATE=CONNECTED", NULL };
+	char *configured[2]   = { "USB_STATE=CONFIGURED", NULL };
+	unsigned long flags;
+	bool conn, conf;
+
+	if (!bf61_android_usb_dev)
+		return;
+
+	spin_lock_irqsave(&bf61_usb_state_lock, flags);
+	conn = bf61_usb_connected;
+	conf = bf61_usb_configured;
+	spin_unlock_irqrestore(&bf61_usb_state_lock, flags);
+
+	if (conn) {
+		cancel_delayed_work_sync(&bf61_typec_off_work);
+		mutex_lock(&bf61_typec_lock);
+		if (bf61_typec_port && !bf61_typec_partner) {
+			struct typec_partner_desc pdesc = { };
+			pdesc.usb_pd = 0;
+			pdesc.accessory = TYPEC_ACCESSORY_NONE;
+			typec_set_data_role(bf61_typec_port, TYPEC_DEVICE);
+			typec_set_pwr_role(bf61_typec_port, TYPEC_SINK);
+			bf61_typec_partner = typec_register_partner(bf61_typec_port, &pdesc);
+			if (IS_ERR(bf61_typec_partner))
+				bf61_typec_partner = NULL;
+		}
+		mutex_unlock(&bf61_typec_lock);
+	} else {
+		/* 2s debounce so USB function switches (adb -> mtp,adb) never grey out Settings UI */
+		mod_delayed_work(system_wq, &bf61_typec_off_work, msecs_to_jiffies(2000));
+	}
+
+	if (conn != bf61_usb_sw_connected) {
+		bf61_usb_sw_connected = conn;
+		kobject_uevent_env(&bf61_android_usb_dev->kobj, KOBJ_CHANGE,
+				   conn ? connected : disconnected);
+		if (!conn)
+			bf61_usb_sw_configured = false;
+	}
+	if (conf && !bf61_usb_sw_configured) {
+		bf61_usb_sw_configured = true;
+		kobject_uevent_env(&bf61_android_usb_dev->kobj, KOBJ_CHANGE,
+				   configured);
+	} else if (!conf) {
+		bf61_usb_sw_configured = false;
+	}
+}
+
+static DECLARE_WORK(bf61_android_usb_work, bf61_android_usb_work_fn);
+
+static void bf61_usb_notify_state(bool connected, bool configured)
+{
+	unsigned long flags;
+	bool changed = false;
+
+	spin_lock_irqsave(&bf61_usb_state_lock, flags);
+	if (bf61_usb_connected != connected || bf61_usb_configured != configured) {
+		bf61_usb_connected = connected;
+		bf61_usb_configured = configured;
+		changed = true;
+	}
+	spin_unlock_irqrestore(&bf61_usb_state_lock, flags);
+
+	if (changed)
+		schedule_work(&bf61_android_usb_work);
+}
+
+static ssize_t state_show(struct device *pdev, struct device_attribute *attr,
+			  char *buf)
+{
+	unsigned long flags;
+	const char *st = "DISCONNECTED";
+
+	spin_lock_irqsave(&bf61_usb_state_lock, flags);
+	if (bf61_usb_configured)
+		st = "CONFIGURED";
+	else if (bf61_usb_connected)
+		st = "CONNECTED";
+	spin_unlock_irqrestore(&bf61_usb_state_lock, flags);
+
+	return sysfs_emit(buf, "%s\n", st);
+}
+static DEVICE_ATTR_RO(state);
+
+static int bf61_android_usb_init(void)
+{
+	int err;
+
+	bf61_android_usb_class = class_create("android_usb");
+	if (IS_ERR(bf61_android_usb_class)) {
+		bf61_android_usb_class = NULL;
+		return -ENOMEM;
+	}
+	bf61_android_usb_dev = device_create(bf61_android_usb_class, NULL,
+					     MKDEV(0, 0), NULL, "android0");
+	if (IS_ERR(bf61_android_usb_dev)) {
+		bf61_android_usb_dev = NULL;
+		class_destroy(bf61_android_usb_class);
+		bf61_android_usb_class = NULL;
+		return -ENOMEM;
+	}
+	err = device_create_file(bf61_android_usb_dev, &dev_attr_state);
+	if (err)
+		pr_err("bf61_android_usb: failed to create state sysfs: %d\n", err);
+	{
+		struct typec_capability cap = { };
+		cap.type = TYPEC_PORT_SNK;
+		cap.data = TYPEC_PORT_UFP;
+		cap.revision = 0x0120;
+		cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
+		bf61_typec_port = typec_register_port(bf61_android_usb_dev, &cap);
+		if (IS_ERR(bf61_typec_port)) {
+			pr_err("bf61_android_usb: typec_register_port failed: %ld\n",
+			       PTR_ERR(bf61_typec_port));
+			bf61_typec_port = NULL;
+		} else {
+			typec_set_data_role(bf61_typec_port, TYPEC_DEVICE);
+			typec_set_pwr_role(bf61_typec_port, TYPEC_SINK);
+			pr_info("bf61_android_usb: registered /sys/class/typec/port0\n");
+		}
+	}
+	return 0;
+}
+
+static void bf61_android_usb_exit(void)
+{
+	cancel_work_sync(&bf61_android_usb_work);
+	cancel_delayed_work_sync(&bf61_typec_off_work);
+	mutex_lock(&bf61_typec_lock);
+	if (bf61_typec_partner) {
+		typec_unregister_partner(bf61_typec_partner);
+		bf61_typec_partner = NULL;
+	}
+	if (bf61_typec_port) {
+		typec_unregister_port(bf61_typec_port);
+		bf61_typec_port = NULL;
+	}
+	mutex_unlock(&bf61_typec_lock);
+	if (bf61_android_usb_dev) {
+		device_remove_file(bf61_android_usb_dev, &dev_attr_state);
+		device_destroy(bf61_android_usb_class, MKDEV(0, 0));
+		bf61_android_usb_dev = NULL;
+	}
+	if (bf61_android_usb_class) {
+		class_destroy(bf61_android_usb_class);
+		bf61_android_usb_class = NULL;
+	}
+}
+
 static int configfs_composite_setup(struct usb_gadget *gadget,
 		const struct usb_ctrlrequest *ctrl)
 {
@@ -1872,7 +2068,14 @@ static int configfs_composite_setup(struct usb_gadget *gadget,
 		return 0;
 	}
 
+	if (!bf61_usb_connected)
+		bf61_usb_notify_state(true, bf61_usb_configured);
 	ret = composite_setup(gadget, ctrl);
+	if (ret >= 0 &&
+	    (ctrl->bRequestType & USB_TYPE_MASK) == USB_TYPE_STANDARD &&
+	    ctrl->bRequest == USB_REQ_SET_CONFIGURATION) {
+		bf61_usb_notify_state(true, le16_to_cpu(ctrl->wValue) != 0);
+	}
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 	return ret;
 }
@@ -1896,6 +2099,7 @@ static void configfs_composite_disconnect(struct usb_gadget *gadget)
 	}
 
 	composite_disconnect(gadget);
+	bf61_usb_notify_state(false, false);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
 
@@ -2095,12 +2299,15 @@ static int __init gadget_cfs_init(void)
 	config_group_init(&gadget_subsys.su_group);
 
 	ret = configfs_register_subsystem(&gadget_subsys);
+	if (!ret)
+		bf61_android_usb_init();
 	return ret;
 }
 module_init(gadget_cfs_init);
 
 static void __exit gadget_cfs_exit(void)
 {
+	bf61_android_usb_exit();
 	configfs_unregister_subsystem(&gadget_subsys);
 }
 module_exit(gadget_cfs_exit);

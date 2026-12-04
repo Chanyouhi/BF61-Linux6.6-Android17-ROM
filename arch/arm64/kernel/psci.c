@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/psci.h>
 #include <linux/mm.h>
+#include <linux/arm-smccc.h>
 
 #include <uapi/linux/psci.h>
 
@@ -95,6 +96,30 @@ static int cpu_psci_cpu_kill(unsigned int cpu)
 	do {
 		err = psci_ops.affinity_info(cpu_logical_map(cpu), 0);
 		if (err == PSCI_0_2_AFFINITY_LEVEL_OFF) {
+			/*
+			 * MT6765/MT6762 EL3 BL31 does not drop SPMC core/cluster power
+			 * inside PSCI_CPU_OFF; it requires MTK_SIP_POWER_DOWN_CORE
+			 * (0xC2000212) and MTK_SIP_POWER_DOWN_CLUSTER (0xC2000210)
+			 * after AFFINITY_LEVEL_OFF so subsequent PSCI_CPU_ON produces
+			 * a real SPMC 0->1 power-on reset edge.
+			 */
+			if (of_machine_is_compatible("mediatek,mt6765") ||
+			    of_machine_is_compatible("mediatek,mt6762")) {
+				struct arm_smccc_res smc_res;
+				unsigned int cluster = cpu / 4;
+				unsigned int c, first = cluster * 4;
+				bool cluster_busy = false;
+
+				arm_smccc_smc(0xC2000212UL, cpu, 0, 0, 0, 0, 0, 0, &smc_res);
+				for (c = first; c < first + 4; c++) {
+					if (cpu_online(c)) {
+						cluster_busy = true;
+						break;
+					}
+				}
+				if (!cluster_busy)
+					arm_smccc_smc(0xC2000210UL, cluster, 0, 0, 0, 0, 0, 0, &smc_res);
+			}
 			pr_info("CPU%d killed (polled %d ms)\n", cpu,
 				jiffies_to_msecs(jiffies - start));
 			return 0;
