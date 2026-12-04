@@ -187,64 +187,111 @@ err_exit:
 	return ret;
 }
 
+/*
+ * BF61: restore the alarm registers in the same way as the stock 4.19
+ * driver.  The caller must hold rtc->lock and pass a converted RTC time
+ * (year offset applied, month 1-based).
+ */
+static int mtk_rtc_restore_alarm(struct mt6397_rtc *rtc,
+				 const struct rtc_time *tm)
+{
+	u16 data[RTC_OFFSET_COUNT];
+	int ret;
+
+	ret = regmap_bulk_read(rtc->regmap, rtc->addr_base + RTC_AL_SEC,
+			       data, RTC_OFFSET_COUNT);
+	if (ret < 0)
+		return ret;
+
+	data[RTC_OFFSET_SEC] = ((data[RTC_OFFSET_SEC] & ~RTC_AL_SEC_MASK) |
+				(tm->tm_sec & RTC_AL_SEC_MASK));
+	data[RTC_OFFSET_MIN] = ((data[RTC_OFFSET_MIN] & ~RTC_AL_MIN_MASK) |
+				(tm->tm_min & RTC_AL_MIN_MASK));
+	data[RTC_OFFSET_HOUR] = ((data[RTC_OFFSET_HOUR] & ~RTC_AL_HOU_MASK) |
+				 (tm->tm_hour & RTC_AL_HOU_MASK));
+	data[RTC_OFFSET_DOM] = ((data[RTC_OFFSET_DOM] & ~RTC_AL_DOM_MASK) |
+				(tm->tm_mday & RTC_AL_DOM_MASK));
+	data[RTC_OFFSET_MTH] = ((data[RTC_OFFSET_MTH] & ~RTC_AL_MTH_MASK) |
+				(tm->tm_mon & RTC_AL_MTH_MASK));
+	data[RTC_OFFSET_YEAR] = ((data[RTC_OFFSET_YEAR] & ~RTC_AL_YEA_MASK) |
+				 (tm->tm_year & RTC_AL_YEA_MASK));
+
+	ret = regmap_bulk_write(rtc->regmap, rtc->addr_base + RTC_AL_SEC,
+				data, RTC_OFFSET_COUNT);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_AL_MASK,
+			   RTC_AL_MASK_DOW);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
+				 RTC_IRQ_EN_ONESHOT_AL,
+				 RTC_IRQ_EN_ONESHOT_AL);
+	if (ret < 0)
+		return ret;
+
+	return mtk_rtc_write_trigger(rtc);
+}
+
 static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 {
 	struct rtc_time *tm = &alm->time;
 	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
+	ktime_t target;
+	u32 irqsta;
 	int ret;
-	u16 data[RTC_OFFSET_COUNT];
+
+	/*
+	 * BF61: the stock 4.19 driver postpones an ordinary wake alarm by
+	 * one second.  The alarmtimer core programs the RTC at the edge of
+	 * its two-second "too close to suspend" window; without this offset
+	 * the RTC can lose the first compare and return -ETIME.  Only
+	 * enabled == 1 is an ordinary alarm; 2..5 are power-on alarm modes.
+	 */
+	if (alm->enabled == 1) {
+		target = rtc_tm_to_ktime(*tm);
+		target = ktime_add_ns(target, NSEC_PER_SEC);
+		*tm = rtc_ktime_to_tm(target);
+	}
 
 	tm->tm_year -= RTC_MIN_YEAR_OFFSET;
 	tm->tm_mon++;
 
 	mutex_lock(&rtc->lock);
-	ret = regmap_bulk_read(rtc->regmap, rtc->addr_base + RTC_AL_SEC,
-			       data, RTC_OFFSET_COUNT);
+
+	/* Clear a stale alarm event and the power-on pending bit before
+	 * reprogramming the compare registers.
+	 */
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
+				 RTC_IRQ_EN_AL, 0);
+	if (ret < 0)
+		goto exit;
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN2,
+				 RTC_PDN2_PWRON_ALARM, 0);
+	if (ret < 0)
+		goto exit;
+	ret = mtk_rtc_write_trigger(rtc);
 	if (ret < 0)
 		goto exit;
 
-	data[RTC_OFFSET_SEC] = ((data[RTC_OFFSET_SEC] & ~(RTC_AL_SEC_MASK)) |
-				(tm->tm_sec & RTC_AL_SEC_MASK));
-	data[RTC_OFFSET_MIN] = ((data[RTC_OFFSET_MIN] & ~(RTC_AL_MIN_MASK)) |
-				(tm->tm_min & RTC_AL_MIN_MASK));
-	data[RTC_OFFSET_HOUR] = ((data[RTC_OFFSET_HOUR] & ~(RTC_AL_HOU_MASK)) |
-				(tm->tm_hour & RTC_AL_HOU_MASK));
-	data[RTC_OFFSET_DOM] = ((data[RTC_OFFSET_DOM] & ~(RTC_AL_DOM_MASK)) |
-				(tm->tm_mday & RTC_AL_DOM_MASK));
-	data[RTC_OFFSET_MTH] = ((data[RTC_OFFSET_MTH] & ~(RTC_AL_MTH_MASK)) |
-				(tm->tm_mon & RTC_AL_MTH_MASK));
-	data[RTC_OFFSET_YEAR] = ((data[RTC_OFFSET_YEAR] & ~(RTC_AL_YEA_MASK)) |
-				(tm->tm_year & RTC_AL_YEA_MASK));
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_IRQ_STA, &irqsta);
+	if (ret < 0)
+		goto exit;
+	if (irqsta)
+		dev_dbg(dev, "cleared alarm status 0x%x\n", irqsta);
 
 	if (alm->enabled) {
-		ret = regmap_bulk_write(rtc->regmap,
-					rtc->addr_base + RTC_AL_SEC,
-					data, RTC_OFFSET_COUNT);
-		if (ret < 0)
-			goto exit;
-		ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_AL_MASK,
-				   RTC_AL_MASK_DOW);
-		if (ret < 0)
-			goto exit;
-		ret = regmap_update_bits(rtc->regmap,
-					 rtc->addr_base + RTC_IRQ_EN,
-					 RTC_IRQ_EN_ONESHOT_AL,
-					 RTC_IRQ_EN_ONESHOT_AL);
-		if (ret < 0)
-			goto exit;
+		ret = mtk_rtc_restore_alarm(rtc, tm);
 	} else {
 		ret = regmap_update_bits(rtc->regmap,
 					 rtc->addr_base + RTC_IRQ_EN,
 					 RTC_IRQ_EN_ONESHOT_AL, 0);
-		if (ret < 0)
-			goto exit;
+		if (ret == 0)
+			ret = mtk_rtc_write_trigger(rtc);
 	}
 
-	/* All alarm time register write to hardware after calling
-	 * mtk_rtc_write_trigger. This can avoid race condition if alarm
-	 * occur happen during writing alarm time register.
-	 */
-	ret = mtk_rtc_write_trigger(rtc);
 exit:
 	mutex_unlock(&rtc->lock);
 	return ret;
