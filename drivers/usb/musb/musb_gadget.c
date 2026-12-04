@@ -2005,6 +2005,18 @@ void musb_g_suspend(struct musb *musb)
 	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 	musb_dbg(musb, "musb_g_suspend: devctl %02x", devctl);
 
+	/*
+	 * BF61: a cable removal can be reported as a suspend interrupt with
+	 * VBUS already gone and no later disconnect/role-none callback.  A
+	 * real bus suspend keeps VBUS present, so release the suspend lock
+	 * only when the VBUS bits are no longer valid.
+	 */
+	if ((devctl & MUSB_DEVCTL_VBUS) != MUSB_DEVCTL_VBUS) {
+		musb->is_active = 0;
+		musb_usb_suspend_unlock(musb);
+		return;
+	}
+
 	switch (musb_get_state(musb)) {
 	case OTG_STATE_B_IDLE:
 		if ((devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS)
