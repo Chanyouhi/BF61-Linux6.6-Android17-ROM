@@ -17,15 +17,19 @@
 #define pr_fmt(fmt) "mt6765-spm: " fmt
 
 #include <linux/arm-smccc.h>
+#include <linux/bitops.h>
 #include <linux/cpu.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/kobject.h>
 #include <linux/kstrtox.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/psci.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <asm/proc-fns.h>
@@ -74,6 +78,13 @@
  */
 #define BF61_SPMFW_IDX                      2U
 
+/*
+ * PWR_STATUS bits that must be clear before BL31 triggers the PCM:
+ * CPU1..3 (bits 10..12), cluster1 (bit 15), CPU4..7 (bits 16..19).
+ * The stock Hybrid result is 0x008043dd; v5's skip=1 left these set.
+ */
+#define BF61_PWR_STATUS_CPU1_7_CLUSTER1     0x000f9c00U
+
 #define SPM_PCM_REG_DATA_INI                0x028
 #define SPM_PCM_REG13_DATA                  0x134
 #define SPM_PCM_REG15_DATA                  0x13C
@@ -93,21 +104,81 @@
 #define SPM_SW_RSV_2                        0x610
 #define WDT_LATCH_SPARE0_FIX                0x780
 
+/* BF61 SSPM mbox1 (SPM_SUSPEND pin, IPI ID 6, slot 2, 8 words). */
+#define BF61_SSPM_MBOX1_BASE                0x10460000UL
+#define BF61_SSPM_MBOX1_CTRL                0x10461000UL
+#define BF61_SSPM_MBOX_SIZE                 0x100UL
+#define BF61_SSPM_MBOX_IN_IRQ               0x0
+#define BF61_SSPM_MBOX_OUT_IRQ              0x4
+#define BF61_SSPM_MBOX_SLOT_SIZE            4U
+/*
+ * SPM_SUSPEND is IPI ID 6, but mbox1 starts at IPI ID 5, so the IN/OUT_IRQ
+ * bit is 6 - 5 = 1 (stock sspm_ipi_mbox.c: mid - mbox->start).
+ */
+#define BF61_SSPM_MBOX1_IRQ_BIT             1U
+#define BF61_SSPM_SLOT                      2U
+#define BF61_SSPM_WORDS                     8U
+#define BF61_SSPM_CMD_SUSPEND               0U
+#define BF61_SSPM_CMD_RESUME                1U
+#define BF61_SSPM_TIMEOUT_MS                20U
+
 #define PCM_WDT_TIMEOUT_SEC                 30U
 #define PCM_WDT_TIMEOUT                     (PCM_WDT_TIMEOUT_SEC * 32768U)
 #define PCM_TIMER_MAX                       (0xffffffffU - PCM_WDT_TIMEOUT)
 
 /*
- * SPM_FLAG_DIS_ATF_ABORT is bit 7 (0x80), not a VPROC/VSRAM DVS bit.
- * pcm_flags 0x00080098 therefore means:
- *   bit 3  DIS_VCORE_DVS
- *   bit 4  DIS_VCORE_DFS
- *   bit 7  DIS_ATF_ABORT
- *   bit 19 SUSPEND_OPTION
- * Bit 9 (DIS_VPROC_VSRAM_DVS) is not set in the stock value.
+ * BF61 stock sleep_def.h flag bits.  Keep these names identical to the
+ * vendor header; in particular:
+ *   - bit 7 is DIS_ATF_ABORT, not DIS_VPROC_VSRAM_DVS
+ *   - bit 9 is DIS_VPROC_VSRAM_DVS
+ *   - DIS_26M_OFF / DIS_SYSPLL_OFF / DIS_MPLL_OFF are *flags1* bits
  */
-static u32 spm_pcm_flags = 0x00080098U;
-static u32 spm_pcm_flags1;
+#define SPM_FLAG_DIS_CPU_PDN                 BIT(0)
+#define SPM_FLAG_DIS_INFRA_PDN               BIT(1)
+#define SPM_FLAG_DIS_DDRPHY_PDN              BIT(2)
+#define SPM_FLAG_DIS_VCORE_DVS               BIT(3)
+#define SPM_FLAG_DIS_VCORE_DFS               BIT(4)
+#define SPM_FLAG_DIS_COMMON_SCENARIO         BIT(5)
+#define SPM_FLAG_DIS_BUS_CLOCK_OFF           BIT(6)
+#define SPM_FLAG_DIS_ATF_ABORT               BIT(7)
+#define SPM_FLAG_KEEP_CSYSPWRUPACK_HIGH      BIT(8)
+#define SPM_FLAG_DIS_VPROC_VSRAM_DVS         BIT(9)
+#define SPM_FLAG_RUN_COMMON_SCENARIO         BIT(10)
+#define SPM_FLAG_DIS_SYSRAM_SLEEP            BIT(16)
+#define SPM_FLAG_DIS_SSPM_SRAM_SLEEP         BIT(17)
+#define SPM_FLAG_DIS_VMODEM_DVS              BIT(18)
+#define SPM_FLAG_SUSPEND_OPTION              BIT(19)
+
+#define SPM_FLAG1_DISABLE_PWRAP_CLK_SWITCH   BIT(3)
+#define SPM_FLAG1_DISABLE_ULPOSC_OFF         BIT(4)
+#define SPM_FLAG1_DIS_ARMPLL_OFF             BIT(15)
+#define SPM_FLAG1_DIS_AXI_BUS_TO_26M         BIT(16)
+#define SPM_FLAG1_DIS_IMP_DIS                BIT(17)
+#define SPM_FLAG1_DIS_IMP_COPY               BIT(18)
+#define SPM_FLAG1_DIS_EMI_TOGGLE_WORKAROUND  BIT(19)
+#define SPM_FLAG1_DIS_DRAM_ENTER_SREF        BIT(20)
+#define SPM_FLAG1_DIS_DRAM_DLL_OFF           BIT(21)
+#define SPM_FLAG1_DIS_PHYPLL_OFF             BIT(22)
+#define SPM_FLAG1_DIS_MPLL_OFF               BIT(23)
+#define SPM_FLAG1_DIS_SYSPLL_OFF             BIT(24)
+#define SPM_FLAG1_DIS_TOP_AXI_CLK_OFF        BIT(25)
+#define SPM_FLAG1_DIS_PCM_26M_SWITCH         BIT(26)
+#define SPM_FLAG1_DIS_CKSQ_OFF               BIT(27)
+#define SPM_FLAG1_DIS_SRCVOLTEN_OFF          BIT(28)
+
+/*
+ * Level 0 keeps CPU PDN enabled (bit0=0) so the stock PSCI state-id 5 path
+ * is still used, but masks every other power-down/DVS that could hang a
+ * first bring-up.  L0..L14 are decoded in S1BIS_FLAG_LADDER.md.
+ */
+#define SPM_S1_L0_FLAGS                     0x000f02deU
+#define SPM_S1_L0_FLAGS1                    0x1fff8018U
+#define SPM_S1_LEVEL_MAX                    14
+#define SPM_S0_KICK_FALLBACK_FLAGS          0x00080098U
+
+static u32 spm_pcm_flags = SPM_S1_L0_FLAGS;
+static u32 spm_pcm_flags1 = SPM_S1_L0_FLAGS1;
+static int spm_s1_level;
 static u32 spm_timer_sec = 2U;
 static u32 spm_resource_req;
 static bool spm_use_psci_deep;
@@ -134,15 +205,77 @@ static u32 spm_last_debug_flag1;
 static u32 spm_last_event_reg;
 static u32 spm_last_isr;
 static u32 spm_last_assert_pc;
-static const char *spm_last_wr = "NONE";
+static const char *spm_last_wr = "WR_UNKNOWN";
 static int spm_last_ret;
 static unsigned long spm_sleep_count;
+
+static bool spm_pre_wfi_debug;
+static u32 spm_last_pre_wfi_pwr;
+static u32 spm_last_pre_wfi_rsv2;
+static u32 spm_last_pre_wfi_reg13;
+static u32 spm_last_pre_wfi_reg15;
+static u32 spm_last_pre_wfi_isr;
+static u64 spm_last_pre_wfi_ns;
+static u32 spm_last_pre_wfi_wdt;
+static bool spm_wdt_armed;
+
+static bool sspm_enable;
+static bool sspm_present;
+static void __iomem *sspm_mbox_base;
+static void __iomem *sspm_mbox_ctrl;
+static u32 sspm_last_cmd;
+static u32 sspm_last_ack;
+static int sspm_last_ret;
+static u64 sspm_last_us;
 
 extern bool mtk_psci_cluster_pdn_skip;
 
 static void __iomem *spm_base;
 static void __iomem *mcucfg_base;
 static struct kobject *spm_kobj;
+
+struct spm_flag_level {
+	const char *name;
+	u32 flags;
+	u32 flags1;
+};
+
+/*
+ * Progressive bisection ladder.  L0 is the safe first-S1 level; each next
+ * level releases one more stock power-down/DVS feature.  L14 is the exact
+ * stock suspend value (0x00080098 / 0x00000000).
+ */
+static const struct spm_flag_level spm_flag_ladder[] = {
+	{ "L0-safe",        0x000f02deU, 0x1fff8018U },
+	{ "L1-26m",         0x000f02deU, 0x13ff8008U },
+	{ "L2-pll",         0x000f02deU, 0x103e0008U },
+	{ "L3-vproc",       0x000f00deU, 0x103e0008U },
+	{ "L4-sysram",      0x000e00deU, 0x103e0008U },
+	{ "L5-sspm-sram",   0x000c00deU, 0x103e0008U },
+	{ "L6-infra",       0x000c00dcU, 0x103e0008U },
+	{ "L7-ddrphy",      0x000c00d8U, 0x103e0008U },
+	{ "L8-vmodem",      0x000800d8U, 0x103e0008U },
+	{ "L9-busclock",    0x00080098U, 0x103e0008U },
+	{ "L10-ddr-sref",   0x00080098U, 0x102e0008U },
+	{ "L11-ddr-dll",    0x00080098U, 0x100e0008U },
+	{ "L12-imp-emi",    0x00080098U, 0x10000008U },
+	{ "L13-srcvolten",  0x00080098U, 0x00000008U },
+	{ "L14-pwrap-stock", 0x00080098U, 0x00000000U },
+};
+
+static int mt6765_spm_apply_level(int level)
+{
+	if (level < 0 || level > SPM_S1_LEVEL_MAX)
+		return -EINVAL;
+
+	spm_s1_level = level;
+	spm_pcm_flags = spm_flag_ladder[level].flags;
+	spm_pcm_flags1 = spm_flag_ladder[level].flags1;
+	pr_info("S1 level %d (%s): pcm_flags=0x%08x pcm_flags1=0x%08x\n",
+		level, spm_flag_ladder[level].name,
+		spm_pcm_flags, spm_pcm_flags1);
+	return 0;
+}
 
 static unsigned long mt6765_spm_fw_status(void)
 {
@@ -186,6 +319,9 @@ static void mt6765_spm_pcm_wdt(bool enable)
 		      enable ? 1 : 0,
 		      enable ? PCM_WDT_TIMEOUT_SEC : 0,
 		      0, 0, 0, 0, &res);
+	spm_wdt_armed = enable;
+	pr_info("PCM WDT %s (%us)\n", enable ? "armed" : "disarmed",
+		enable ? PCM_WDT_TIMEOUT_SEC : 0);
 }
 
 static void mt6765_spm_clear_irq(void)
@@ -201,10 +337,123 @@ static void mt6765_spm_clear_irq(void)
 	 * would leave the SPM IRQ pending, causing an interrupt storm.
 	 */
 	isr = readl_relaxed(spm_base + SPM_IRQ_STA);
-	spm_last_isr = isr;
+	if (isr && !spm_last_isr)
+		spm_last_isr = isr;
 	if (isr)
 		arm_smccc_smc(MTK_SIP_KERNEL_SPM_IRQ0_HANDLER,
 			      isr, 0, 0, 0, 0, 0, 0, &res);
+}
+
+static void mt6765_spm_pre_wfi_snapshot(void)
+{
+	if (!spm_base)
+		return;
+
+	spm_last_pre_wfi_ns = ktime_get_ns();
+	spm_last_pre_wfi_pwr = readl_relaxed(spm_base + SPM_PWR_STATUS);
+	spm_last_pre_wfi_rsv2 = readl_relaxed(spm_base + SPM_SW_RSV_2);
+	spm_last_pre_wfi_reg13 = readl_relaxed(spm_base + SPM_PCM_REG13_DATA);
+	spm_last_pre_wfi_reg15 = readl_relaxed(spm_base + SPM_PCM_REG15_DATA);
+	spm_last_pre_wfi_isr = readl_relaxed(spm_base + SPM_IRQ_STA);
+	spm_last_pre_wfi_wdt = spm_wdt_armed;
+
+	if (!spm_pre_wfi_debug)
+		return;
+
+	/*
+	 * This is intentionally synchronous: when the test boot uses
+	 * no_console_suspend, the last line before WFI reaches the serial
+	 * console even if the CPU never returns.
+	 */
+	pr_emerg("PRE-WFI pwr=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x isr=0x%08x flags=0x%08x flags1=0x%08x timer=%u\n",
+		 spm_last_pre_wfi_pwr, spm_last_pre_wfi_rsv2,
+		 spm_last_pre_wfi_reg13, spm_last_pre_wfi_reg15,
+		 spm_last_pre_wfi_isr, spm_pcm_flags, spm_pcm_flags1,
+		 spm_timer_sec);
+	mdelay(50);
+}
+
+static bool mt6765_sspm_probe(void)
+{
+	u32 in_irq;
+	u32 out_irq;
+
+	sspm_mbox_base = ioremap(BF61_SSPM_MBOX1_BASE, BF61_SSPM_MBOX_SIZE);
+	sspm_mbox_ctrl = ioremap(BF61_SSPM_MBOX1_CTRL, BF61_SSPM_MBOX_SIZE);
+	if (!sspm_mbox_base || !sspm_mbox_ctrl) {
+		pr_warn("SSPM mbox1 ioremap failed\n");
+		return false;
+	}
+
+	in_irq = readl_relaxed(sspm_mbox_ctrl + BF61_SSPM_MBOX_IN_IRQ);
+	out_irq = readl_relaxed(sspm_mbox_ctrl + BF61_SSPM_MBOX_OUT_IRQ);
+	sspm_present = true;
+	pr_info("SSPM mbox1 probe: in_irq=0x%08x out_irq=0x%08x\n",
+		in_irq, out_irq);
+	return true;
+}
+
+static int mt6765_sspm_send(u32 cmd, u32 timeout_ms)
+{
+	ktime_t start, deadline;
+	u32 data[BF61_SSPM_WORDS] = { cmd };
+	u32 out_irq;
+	u32 slot_off = BF61_SSPM_SLOT * BF61_SSPM_MBOX_SLOT_SIZE;
+	u32 bit = BIT(BF61_SSPM_MBOX1_IRQ_BIT);
+	int ret = 0;
+	int i;
+
+	if (!sspm_present || !sspm_mbox_base || !sspm_mbox_ctrl)
+		return -ENODEV;
+
+	start = ktime_get();
+	sspm_last_cmd = cmd;
+	sspm_last_ret = 0;
+	sspm_last_ack = 0;
+	sspm_last_us = 0;
+
+	/* A stale ack from a previous owner must not satisfy this request. */
+	out_irq = readl_relaxed(sspm_mbox_ctrl + BF61_SSPM_MBOX_OUT_IRQ);
+	if (out_irq & bit)
+		writel_relaxed(bit, sspm_mbox_ctrl + BF61_SSPM_MBOX_OUT_IRQ);
+
+	if (cmd == BF61_SSPM_CMD_SUSPEND) {
+		u64 ns = ktime_get_ns();
+
+		data[1] = lower_32_bits(ns);
+		data[2] = upper_32_bits(ns);
+	}
+	for (i = 0; i < BF61_SSPM_WORDS; i++)
+		writel_relaxed(data[i], sspm_mbox_base + slot_off +
+			       i * BF61_SSPM_MBOX_SLOT_SIZE);
+	/* Publish the whole slot before raising IN_IRQ. */
+	wmb();
+	writel_relaxed(bit, sspm_mbox_ctrl + BF61_SSPM_MBOX_IN_IRQ);
+
+	deadline = ktime_add_ms(start, timeout_ms);
+	for (;;) {
+		out_irq = readl_relaxed(sspm_mbox_ctrl + BF61_SSPM_MBOX_OUT_IRQ);
+		if (out_irq & bit)
+			break;
+		if (ktime_after(ktime_get(), deadline)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		/* ->enter runs with IRQs disabled; msleep is not usable. */
+		udelay(10);
+	}
+
+	if (!ret) {
+		/* Pair with the writer's wmb() before reading the ack word. */
+		rmb();
+		sspm_last_ack = readl_relaxed(sspm_mbox_base + slot_off);
+		writel_relaxed(bit, sspm_mbox_ctrl + BF61_SSPM_MBOX_OUT_IRQ);
+	}
+	sspm_last_ret = ret;
+	sspm_last_us = ktime_us_delta(ktime_get(), start);
+	pr_info("SSPM cmd %u -> ret=%d ack=0x%08x us=%llu\n",
+		cmd, ret, sspm_last_ack, sspm_last_us);
+	return ret;
 }
 
 static irqreturn_t mt6765_spm_irq_handler(int irq, void *data)
@@ -261,16 +510,34 @@ static void mt6765_spm_snapshot_wake_status(void)
 	spm_last_pwr_sta2 = readl_relaxed(spm_base + SPM_PWR_STATUS_2ND);
 }
 
+enum spm_wr_reason {
+	SPM_WR_NONE = 0,
+	SPM_WR_UART_BUSY,
+	SPM_WR_PCM_ASSERT,
+	SPM_WR_PCM_TIMER,
+	SPM_WR_WAKE_SRC,
+	SPM_WR_UNKNOWN,
+};
+
+static const char * const spm_wr_name[] = {
+	[SPM_WR_NONE] = "WR_NONE",
+	[SPM_WR_UART_BUSY] = "WR_UART_BUSY",
+	[SPM_WR_PCM_ASSERT] = "WR_PCM_ASSERT",
+	[SPM_WR_PCM_TIMER] = "WR_PCM_TIMER",
+	[SPM_WR_WAKE_SRC] = "WR_WAKE_SRC",
+	[SPM_WR_UNKNOWN] = "WR_UNKNOWN",
+};
+
 static const char *mt6765_spm_wr_name(void)
 {
 	if (spm_last_assert_pc)
-		return "PCM_ASSERT";
-	if ((spm_last_rsv0 & (1U << 0)) &&
-	    (spm_last_wake_misc & (1U << 19)))
-		return "PCM_TIMER";
-	if (spm_last_rsv0)
-		return "WAKE_SRC";
-	return "NONE";
+		return spm_wr_name[SPM_WR_PCM_ASSERT];
+	if ((spm_last_rsv0 & BIT(0)) &&
+	    (spm_last_wake_misc & BIT(19)))
+		return spm_wr_name[SPM_WR_PCM_TIMER];
+	if (spm_last_rsv0 || spm_last_wake_sta || spm_last_wake_ext_sta)
+		return spm_wr_name[SPM_WR_WAKE_SRC];
+	return spm_wr_name[SPM_WR_UNKNOWN];
 }
 
 static int mt6765_spm_enter_hybrid(void)
@@ -320,6 +587,17 @@ static int mt6765_spm_enter_spm(void)
 		return -EAGAIN;
 
 	/*
+	 * CPU1..7 must really be SPMC-powered-off before BL31 triggers the
+	 * PCM.  PSCI CPU_OFF alone does not clear PWR_STATUS on MT6765; the
+	 * MTK 0x212/0x210 calls do.  skip=1 was the v5 first-test mistake and
+	 * leaves the PCM waiting for a power state it will never see.
+	 */
+	if (mtk_psci_cluster_pdn_skip) {
+		pr_err("refusing spm_psci: psci_cluster_pdn_skip=1 leaves CPU1..7/cluster1 powered\n");
+		return -EAGAIN;
+	}
+
+	/*
 	 * suspend_enter() has frozen the secondary CPUs before ->enter(), so
 	 * this is the first point where the single-CPU precondition is true.
 	 * Do not put this check in ->begin(): all CPUs are still online there.
@@ -335,28 +613,57 @@ static int mt6765_spm_enter_spm(void)
 	}
 
 	spm_last_pwr_sta = readl_relaxed(spm_base + SPM_PWR_STATUS);
+	if (spm_last_pwr_sta & BF61_PWR_STATUS_CPU1_7_CLUSTER1) {
+		pr_err("refusing spm_psci: CPU1..7/cluster1 still powered (pwr=0x%08x, mask=0x%08x)\n",
+		       spm_last_pwr_sta, BF61_PWR_STATUS_CPU1_7_CLUSTER1);
+		return -EAGAIN;
+	}
+	pr_info("S1 enter: level=%d pcm_flags=0x%08x pcm_flags1=0x%08x pwr=0x%08x timer=%u\n",
+		spm_s1_level, spm_pcm_flags, spm_pcm_flags1,
+		spm_last_pwr_sta, spm_timer_sec);
 	timer_val = spm_timer_sec ? spm_timer_sec * 32768U : PCM_TIMER_MAX;
 
 	/*
-	 * Keep the PCM watchdog armed for every true-SPM test.  If the PCM
-	 * never returns, BL31 resets the SoC instead of leaving it wedged.
+	 * Stock 4.19 order:
+	 *   WDT arm -> IRQ backup -> SSPM SPM_SUSPEND -> SUSPEND_ARGS ->
+	 *   WFI -> wake snapshot -> SSPM SPM_RESUME -> IRQ restore ->
+	 *   ISR clear -> WDT disarm.
+	 *
+	 * The PCM WDT only covers PCM execution.  A hang before
+	 * spm_suspend_pre() (for example a bad CPU/cluster power state) will
+	 * not be reset by it, so the power-state precondition above must be
+	 * correct before relying on the WDT.
 	 */
 	mt6765_spm_pcm_wdt(true);
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_BACKUP,
+		      0, 0, 0, 0, 0, 0, &res);
+
+	if (sspm_enable) {
+		ret = mt6765_sspm_send(BF61_SSPM_CMD_SUSPEND, BF61_SSPM_TIMEOUT_MS);
+		if (ret) {
+			pr_err("SSPM SPM_SUSPEND failed (%d); aborting S1\n", ret);
+			mt6765_spm_pcm_wdt(false);
+			return ret;
+		}
+	}
 
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_SUSPEND_ARGS,
 		      spm_pcm_flags, spm_pcm_flags1, timer_val,
 		      spm_resource_req, 0, 0, 0, &res);
 
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_BACKUP,
-		      0, 0, 0, 0, 0, 0, &res);
+	mt6765_spm_pre_wfi_snapshot();
 
 	ret = psci_cpu_suspend_enter(BF61_PSCI_SUSPEND_STATE);
 
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_RESTORE,
-		      0, 0, 0, 0, 0, 0, &res);
-
 	mt6765_spm_snapshot_wake_status();
 	spm_last_wr = mt6765_spm_wr_name();
+
+	if (sspm_enable)
+		mt6765_sspm_send(BF61_SSPM_CMD_RESUME, BF61_SSPM_TIMEOUT_MS);
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_IRQ_RESTORE,
+		      0, 0, 0, 0, 0, 0, &res);
 	mt6765_spm_clear_irq();
 	mt6765_spm_pcm_wdt(false);
 
@@ -414,6 +721,11 @@ static int mt6765_spm_begin(suspend_state_t state)
 
 static int mt6765_spm_prepare(void)
 {
+	if (spm_use_psci_deep && mtk_psci_cluster_pdn_skip) {
+		pr_err("refusing spm_psci: psci_cluster_pdn_skip=1 is not a valid S1 state\n");
+		return -EBUSY;
+	}
+
 	if (spm_use_psci_deep &&
 	    (!spm_ready || mt6765_spm_fw_status() != 2 || pm_wakeup_pending()))
 		return -EBUSY;
@@ -497,11 +809,74 @@ static ssize_t regs_show(struct kobject *kobj, struct kobj_attribute *attr,
 }
 static struct kobj_attribute regs_attr = __ATTR_RO(regs);
 
+static const char * const spm_wakesrc_name[32] = {
+	[0] = "R12_PCM_TIMER",
+	[1] = "R12_SSPM_WDT_EVENT_B",
+	[2] = "R12_KP_IRQ_B",
+	[3] = "R12_APWDT_EVENT_B",
+	[4] = "R12_APXGPT1_EVENT_B",
+	[5] = "R12_CONN2AP_SPM_WAKEUP_B",
+	[6] = "R12_EINT_EVENT_B",
+	[7] = "R12_CONN_WDT_IRQ_B",
+	[8] = "R12_CCIF0_EVENT_B",
+	[9] = "R12_LOWBATTERY_IRQ_B",
+	[10] = "R12_SSPM_SPM_IRQ_B",
+	[11] = "R12_SCP_SPM_IRQ_B",
+	[12] = "R12_SCP_WDT_EVENT_B",
+	[13] = "R12_PCM_WDT_WAKEUP_B",
+	[14] = "R12_USB_CDSC_B",
+	[15] = "R12_USB_POWERDWN_B",
+	[16] = "R12_SYS_TIMER_EVENT_B",
+	[17] = "R12_EINT_EVENT_SECURE_B",
+	[18] = "R12_CCIF1_EVENT_B",
+	[19] = "R12_UART0_IRQ_B",
+	[20] = "R12_AFE_IRQ_MCU_B",
+	[21] = "R12_THERM_CTRL_EVENT_B",
+	[22] = "R12_SYS_CIRQ_IRQ_B",
+	[23] = "R12_MD2AP_PEER_EVENT_B",
+	[24] = "R12_CSYSPWREQ_B",
+	[25] = "R12_MD1_WDT_B",
+	[26] = "R12_CLDMA_EVENT_B",
+	[27] = "R12_SEJ_WDT_GPT_B",
+	[28] = "R12_ALL_SSPM_WAKEUP_B",
+	[29] = "R12_CPU_IRQ_B",
+	[30] = "R12_CPU_WFI_AND_B",
+	[31] = "R12_MCUSYS_IDLE_TO_EMI_ALL_B",
+};
+
+static void mt6765_spm_wake_decode(u32 val, char *out, size_t len)
+{
+	size_t used = 0;
+	int i;
+
+	if (!len)
+		return;
+	out[0] = '\0';
+	for (i = 0; i < 32; i++) {
+		if (!(val & BIT(i)))
+			continue;
+		used += scnprintf(out + used, len - used, "%s%s",
+				  used ? "|" : "", spm_wakesrc_name[i]);
+		if (used >= len)
+			break;
+	}
+	if (!out[0])
+		scnprintf(out, len, "NONE");
+}
+
 static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 			      char *buf)
 {
+	char wake_names[512];
+	char wake_ext_names[512];
+
+	mt6765_spm_wake_decode(spm_last_wake_sta, wake_names,
+			       sizeof(wake_names));
+	mt6765_spm_wake_decode(spm_last_wake_ext_sta, wake_ext_names,
+			       sizeof(wake_ext_names));
+
 	return sysfs_emit(buf,
-			  "mode=%s count=%lu ret=%d wr=%s assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu\n",
+			  "mode=%s count=%lu ret=%d wr=%s assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu pre_pwr=0x%08x r12_names=%s r12_ext_names=%s\n",
 			  spm_use_psci_deep ? "spm_psci" : "hybrid",
 			  spm_sleep_count, spm_last_ret, spm_last_wr,
 			  spm_last_assert_pc,
@@ -509,7 +884,8 @@ static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 			  spm_last_wake_sta, spm_last_wake_ext_sta,
 			  spm_last_wake_misc, spm_last_rsv0, spm_last_rsv2,
 			  spm_last_reg13, spm_last_reg15, spm_last_timer_out,
-			  spm_last_wdt_out, spm_last_isr, spm_irq_count);
+			  spm_last_wdt_out, spm_last_isr, spm_irq_count,
+			  spm_last_pre_wfi_pwr, wake_names, wake_ext_names);
 }
 static struct kobj_attribute last_wake_attr = __ATTR_RO(last_wake);
 
@@ -534,11 +910,14 @@ static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 		} else {
 			spm_use_psci_deep = true;
 			/*
-			 * Keep the MTK C3 core/cluster power-down out of the
-			 * first true-SPM tests.  It can be re-enabled through
-			 * the psci_cluster_pdn_skip attribute.
+			 * S1 requires CPU1..7/cluster1 to be SPMC-powered-off
+			 * by the MTK C3 path; otherwise BL31's PCM waits for a
+			 * PWR_STATUS that never arrives.  Force the proven
+			 * Hybrid power-down path, not the v5 skip=1 mistake.
 			 */
-			mtk_psci_cluster_pdn_skip = true;
+			if (mtk_psci_cluster_pdn_skip)
+				pr_warn("spm_psci: clearing psci_cluster_pdn_skip (must be 0 for S1)\n");
+			mtk_psci_cluster_pdn_skip = false;
 		}
 	} else {
 		ret = -EINVAL;
@@ -565,11 +944,77 @@ static ssize_t psci_cluster_pdn_skip_store(struct kobject *kobj,
 
 	if (ret)
 		return ret;
+	if (val)
+		pr_warn("psci_cluster_pdn_skip=1: CPU1..7 stay powered and S1 will refuse to enter\n");
 	mtk_psci_cluster_pdn_skip = val;
 	return count;
 }
 static struct kobj_attribute psci_cluster_pdn_skip_attr =
 	__ATTR_RW(psci_cluster_pdn_skip);
+
+static ssize_t s1_level_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	const char *name = "custom";
+
+	if (spm_s1_level >= 0 && spm_s1_level <= SPM_S1_LEVEL_MAX)
+		name = spm_flag_ladder[spm_s1_level].name;
+
+	return sysfs_emit(buf, "%d %s pcm_flags=0x%08x pcm_flags1=0x%08x\n",
+			  spm_s1_level, name, spm_pcm_flags, spm_pcm_flags1);
+}
+
+static ssize_t s1_level_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	int level;
+	int ret = kstrtoint(buf, 0, &level);
+
+	if (ret)
+		return ret;
+
+	mutex_lock(&spm_mode_lock);
+	ret = mt6765_spm_apply_level(level);
+	mutex_unlock(&spm_mode_lock);
+
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute s1_level_attr = __ATTR_RW(s1_level);
+
+static ssize_t pre_wfi_debug_show(struct kobject *kobj,
+				  struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", spm_pre_wfi_debug);
+}
+
+static ssize_t pre_wfi_debug_store(struct kobject *kobj,
+				   struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	bool val;
+	int ret = kstrtobool(buf, &val);
+
+	if (ret)
+		return ret;
+	spm_pre_wfi_debug = val;
+	return count;
+}
+
+static struct kobj_attribute pre_wfi_debug_attr = __ATTR_RW(pre_wfi_debug);
+
+static ssize_t last_pre_wfi_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf,
+			  "pwr=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x isr=0x%08x ns=%llu wdt_armed=%u\n",
+			  spm_last_pre_wfi_pwr, spm_last_pre_wfi_rsv2,
+			  spm_last_pre_wfi_reg13, spm_last_pre_wfi_reg15,
+			  spm_last_pre_wfi_isr, spm_last_pre_wfi_ns,
+			  spm_last_pre_wfi_wdt);
+}
+
+static struct kobj_attribute last_pre_wfi_attr = __ATTR_RO(last_pre_wfi);
 
 static ssize_t pcm_flags_show(struct kobject *kobj, struct kobj_attribute *attr,
 			      char *buf)
@@ -586,6 +1031,7 @@ static ssize_t pcm_flags_store(struct kobject *kobj, struct kobj_attribute *attr
 	if (ret)
 		return ret;
 	spm_pcm_flags = val;
+	spm_s1_level = -1;
 	return count;
 }
 static struct kobj_attribute pcm_flags_attr = __ATTR_RW(pcm_flags);
@@ -605,6 +1051,7 @@ static ssize_t pcm_flags1_store(struct kobject *kobj, struct kobj_attribute *att
 	if (ret)
 		return ret;
 	spm_pcm_flags1 = val;
+	spm_s1_level = -1;
 	return count;
 }
 static struct kobj_attribute pcm_flags1_attr = __ATTR_RW(pcm_flags1);
@@ -628,6 +1075,72 @@ static ssize_t timer_sec_store(struct kobject *kobj, struct kobj_attribute *attr
 }
 static struct kobj_attribute timer_sec_attr = __ATTR_RW(timer_sec);
 
+static ssize_t sspm_enable_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", sspm_enable);
+}
+
+static ssize_t sspm_enable_store(struct kobject *kobj,
+				 struct kobj_attribute *attr,
+				 const char *buf, size_t count)
+{
+	bool val;
+	int ret = kstrtobool(buf, &val);
+
+	if (ret)
+		return ret;
+	if (val && !sspm_present)
+		return -ENODEV;
+	sspm_enable = val;
+	pr_info("SSPM handshake %s\n", val ? "enabled" : "disabled");
+	return count;
+}
+
+static struct kobj_attribute sspm_enable_attr = __ATTR_RW(sspm_enable);
+
+static ssize_t sspm_state_show(struct kobject *kobj,
+			       struct kobj_attribute *attr, char *buf)
+{
+	u32 in_irq = 0;
+	u32 out_irq = 0;
+
+	if (sspm_present) {
+		in_irq = readl_relaxed(sspm_mbox_ctrl + BF61_SSPM_MBOX_IN_IRQ);
+		out_irq = readl_relaxed(sspm_mbox_ctrl + BF61_SSPM_MBOX_OUT_IRQ);
+	}
+
+	return sysfs_emit(buf,
+			  "present=%d enabled=%d in_irq=0x%08x out_irq=0x%08x last_cmd=%u last_ret=%d last_ack=0x%08x last_us=%llu\n",
+			  sspm_present, sspm_enable, in_irq, out_irq,
+			  sspm_last_cmd, sspm_last_ret, sspm_last_ack,
+			  sspm_last_us);
+}
+
+static struct kobj_attribute sspm_state_attr = __ATTR_RO(sspm_state);
+
+static ssize_t sspm_test_store(struct kobject *kobj,
+			       struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	u32 cmd;
+	int ret;
+
+	if (!sspm_present)
+		return -ENODEV;
+
+	ret = kstrtou32(buf, 0, &cmd);
+	if (ret)
+		return ret;
+	if (cmd > BF61_SSPM_CMD_RESUME)
+		return -EINVAL;
+
+	ret = mt6765_sspm_send(cmd, BF61_SSPM_TIMEOUT_MS);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute sspm_test_attr = __ATTR_WO(sspm_test);
+
 static struct attribute *mt6765_spm_attrs[] = {
 	&fw_status_attr.attr,
 	&last_wake_attr.attr,
@@ -635,10 +1148,16 @@ static struct attribute *mt6765_spm_attrs[] = {
 	&wake_src_attr.attr,
 	&regs_attr.attr,
 	&mode_attr.attr,
+	&s1_level_attr.attr,
 	&psci_cluster_pdn_skip_attr.attr,
 	&pcm_flags_attr.attr,
 	&pcm_flags1_attr.attr,
 	&timer_sec_attr.attr,
+	&pre_wfi_debug_attr.attr,
+	&last_pre_wfi_attr.attr,
+	&sspm_enable_attr.attr,
+	&sspm_state_attr.attr,
+	&sspm_test_attr.attr,
 	NULL,
 };
 
@@ -700,6 +1219,9 @@ static int __init mt6765_spm_suspend_init(void)
 		return -ENOMEM;
 	}
 
+	mt6765_spm_apply_level(0);
+	mt6765_sspm_probe();
+
 	/* Select the stock PCM image explicitly; do not use index 1. */
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SPMFW_IDX,
 		      BF61_SPMFW_IDX, 0, 0, 0, 0, 0, &res);
@@ -714,7 +1236,8 @@ static int __init mt6765_spm_suspend_init(void)
 		if (st != 2 || reg15 == 0) {
 			pr_info("stock vcorefs not ready (fw=%lu reg15=0x%08x); retry #60 suspend flags\n",
 				st, reg15);
-			st = mt6765_spm_kick_pcm(BF61_SPMFW_IDX, spm_pcm_flags);
+			st = mt6765_spm_kick_pcm(BF61_SPMFW_IDX,
+						 SPM_S0_KICK_FALLBACK_FLAGS);
 		}
 		pr_info("kick result: fw_status=%lu\n", st);
 	}
