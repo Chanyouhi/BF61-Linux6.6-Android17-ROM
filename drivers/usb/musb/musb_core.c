@@ -2815,17 +2815,15 @@ static int musb_suspend(struct device *dev)
 
 	cancel_delayed_work_sync(&musb->gadget_work);
 
-	spin_lock_irqsave(&musb->lock, flags);
-	if (is_peripheral_active(musb) && musb->softconnect) {
-		u8 power = musb_readb(musb->mregs, MUSB_POWER);
-
-		power &= ~MUSB_POWER_SOFTCONN;
-		musb_writeb(musb->mregs, MUSB_POWER, power);
-		musb_g_disconnect(musb);
-	}
-	spin_unlock_irqrestore(&musb->lock, flags);
-	if (is_peripheral_active(musb) && musb->softconnect)
-		mdelay(10);
+	/*
+	 * BF61: do not drop MUSB_POWER_SOFTCONN or call musb_g_disconnect()
+	 * here.  The disconnect generates a gadget state change and a
+	 * NETLINK wakeup event while dpm_suspend() is still running, which
+	 * aborts the suspend in the middle and makes the host re-enumerate
+	 * every retry.  The "USB suspend lock" keeps the system awake while
+	 * a peripheral session is connected, so a connected cable never
+	 * reaches this path; an unplugged cable releases the wake lock.
+	 */
 
 	musb_platform_disable(musb);
 	musb_disable_interrupts(musb);
@@ -2896,8 +2894,11 @@ static int musb_resume(struct device *dev)
 	if (error)
 		dev_err(musb->controller, "resume work failed with %i\n",
 			error);
-	if (musb->gadget_driver && musb->softconnect)
-		schedule_delayed_work(&musb->gadget_work, msecs_to_jiffies(50));
+	/*
+	 * BF61: the old suspend path cleared SOFTCONN and queued this work to
+	 * reconnect 50 ms after resume.  It no longer disconnects, so avoid
+	 * the spurious re-enumeration as well.
+	 */
 	spin_unlock_irqrestore(&musb->lock, flags);
 
 	pm_runtime_mark_last_busy(dev);

@@ -21,6 +21,23 @@
 #include "musb_core.h"
 #include "musb_trace.h"
 
+/*
+ * BF61: the stock 4.19 glue driver keeps "USB suspend lock" held while a
+ * peripheral session is alive.  Without it, a PC host keeps VBUS applied,
+ * SystemSuspend reaches musb_suspend(), and the old disconnect/reconnect
+ * dance aborts dpm_suspend() through the NETLINK wakeup source every time.
+ */
+static void musb_usb_suspend_lock(struct musb *musb)
+{
+	if (musb->usb_lock)
+		__pm_stay_awake(musb->usb_lock);
+}
+
+static void musb_usb_suspend_unlock(struct musb *musb)
+{
+	if (musb->usb_lock)
+		__pm_relax(musb->usb_lock);
+}
 
 /* ----------------------------------------------------------------------- */
 
@@ -1812,6 +1829,10 @@ int musb_gadget_setup(struct musb *musb)
 	INIT_DELAYED_WORK(&musb->gadget_work, musb_gadget_work);
 	musb_g_init_endpoints(musb);
 
+	musb->usb_lock = wakeup_source_register(NULL, "USB suspend lock");
+	if (!musb->usb_lock)
+		dev_warn(musb->controller, "USB suspend lock unavailable\n");
+
 	musb->is_active = 0;
 	musb_platform_try_idle(musb, 0);
 
@@ -1823,6 +1844,8 @@ int musb_gadget_setup(struct musb *musb)
 err:
 	musb->g.dev.parent = NULL;
 	device_unregister(&musb->g.dev);
+	wakeup_source_unregister(musb->usb_lock);
+	musb->usb_lock = NULL;
 	return status;
 }
 
@@ -1832,7 +1855,10 @@ void musb_gadget_cleanup(struct musb *musb)
 		return;
 
 	cancel_delayed_work_sync(&musb->gadget_work);
+	musb_usb_suspend_unlock(musb);
 	usb_del_gadget_udc(&musb->g);
+	wakeup_source_unregister(musb->usb_lock);
+	musb->usb_lock = NULL;
 }
 
 /*
@@ -1929,6 +1955,8 @@ static int musb_gadget_stop(struct usb_gadget *g)
 	musb_platform_try_idle(musb, 0);
 	spin_unlock_irqrestore(&musb->lock, flags);
 
+	musb_usb_suspend_unlock(musb);
+
 	/*
 	 * FIXME we need to be able to register another
 	 * gadget driver here and have everything work;
@@ -1956,6 +1984,7 @@ void musb_g_resume(struct musb *musb)
 	case OTG_STATE_B_WAIT_ACON:
 	case OTG_STATE_B_PERIPHERAL:
 		musb->is_active = 1;
+		musb_usb_suspend_lock(musb);
 		if (musb->gadget_driver && musb->gadget_driver->resume) {
 			spin_unlock(&musb->lock);
 			musb->gadget_driver->resume(&musb->g);
@@ -2048,6 +2077,7 @@ void musb_g_disconnect(struct musb *musb)
 	}
 
 	musb->is_active = 0;
+	musb_usb_suspend_unlock(musb);
 }
 
 void musb_g_reset(struct musb *musb)
@@ -2086,6 +2116,7 @@ __acquires(musb->lock)
 	/* start in USB_STATE_DEFAULT */
 	musb->is_active = 1;
 	musb->is_suspended = 0;
+	musb_usb_suspend_lock(musb);
 	MUSB_DEV_MODE(musb);
 	musb->address = 0;
 	musb->ep0_state = MUSB_EP0_STAGE_SETUP;

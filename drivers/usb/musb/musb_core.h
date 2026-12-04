@@ -23,6 +23,7 @@
 #include <linux/usb/musb.h>
 #include <linux/phy/phy.h>
 #include <linux/workqueue.h>
+#include <linux/pm_wakeup.h>
 
 struct musb;
 struct musb_hw_ep;
@@ -407,6 +408,7 @@ struct musb {
 	enum musb_g_ep0_state	ep0_state;
 	struct usb_gadget	g;			/* the gadget */
 	struct usb_gadget_driver *gadget_driver;	/* its driver */
+	struct wakeup_source	*usb_lock;		/* BF61 USB suspend lock */
 	struct usb_hcd		*hcd;			/* the usb hcd */
 
 	const struct musb_hdrc_config *config;
