@@ -362,8 +362,20 @@
 	#interrupt-cells = <2>;
 
 	keys {
+		/*
+		 * PMIC power key is the primary wake source.  Keep it
+		 * explicit here even though mt6357.dtsi also declares it;
+		 * mtk-pmic-keys uses the child wakeup-source property to
+		 * call enable_irq_wake() -> EINT144.
+		 */
+		key-power {
+			linux,keycodes = <KEY_POWER>;
+			wakeup-source;
+		};
+
 		key-home {
 			linux,keycodes = <KEY_VOLUMEUP>;
+			wakeup-source;
 		};
 	};
 
