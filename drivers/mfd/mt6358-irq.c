@@ -128,13 +128,59 @@ static void pmic_irq_sync_unlock(struct irq_data *data)
 	mutex_unlock(&chip->irqlock);
 }
 
+/*
+ * The PMIC is the only wake source for the power key and the RTC alarm.
+ * Its top-level IRQ is EINT144 on MT6357/MT6765.  The PMIC irq domain is
+ * a legacy linear domain, so a child irq_data has no parent_data and
+ * irq_chip_set_wake_parent() cannot reach EINT144.  If this chip sets
+ * IRQCHIP_SKIP_SET_WAKE, enable_irq_wake() on a PMIC child (RTC alarm,
+ * power key, home key) is dropped entirely.  mtk_eint_do_suspend() then
+ * masks EINT144 during suspend, so the PMIC IRQ cannot reach the SPM and
+ * the device only wakes from the PCM timer.
+ *
+ * Explicitly enable/disable wake on the top-level PMIC IRQ instead.  The
+ * first wake-enabled child owns the top-level IRQ; the last one releases
+ * it, so RTC and key wake can coexist.
+ */
+static int mt6358_irq_set_wake(struct irq_data *data, unsigned int on)
+{
+	struct mt6397_chip *chip = irq_data_get_irq_chip_data(data);
+	struct pmic_irq_data *irqd = chip->irq_data;
+	int ret = 0;
+
+	mutex_lock(&chip->irqlock);
+	if (on) {
+		if (!irqd->wake_count) {
+			ret = enable_irq_wake(chip->irq);
+			if (ret)
+				dev_warn(chip->dev,
+					 "enable EINT%d wake failed: %d\n",
+					 chip->irq, ret);
+			else
+				dev_info(chip->dev,
+					 "PMIC hwirq %lu wake -> EINT%d\n",
+					 data->hwirq, chip->irq);
+		}
+		if (!ret)
+			irqd->wake_count++;
+	} else {
+		if (irqd->wake_count)
+			irqd->wake_count--;
+		if (!irqd->wake_count)
+			disable_irq_wake(chip->irq);
+	}
+	mutex_unlock(&chip->irqlock);
+
+	return ret;
+}
+
 static struct irq_chip mt6358_irq_chip = {
 	.name = "mt6358-irq",
-	.flags = IRQCHIP_SKIP_SET_WAKE,
 	.irq_enable = pmic_irq_enable,
 	.irq_disable = pmic_irq_disable,
 	.irq_bus_lock = pmic_irq_lock,
 	.irq_bus_sync_unlock = pmic_irq_sync_unlock,
+	.irq_set_wake = mt6358_irq_set_wake,
 };
 
 static void mt6358_irq_sp_handler(struct mt6397_chip *chip,
