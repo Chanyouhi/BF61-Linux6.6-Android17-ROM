@@ -33,8 +33,12 @@
 #define MTK_SIP_KERNEL_SPM_SUSPEND_ARGS     0xC2000220U
 #define MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS  0xC2000221U
 #define MTK_SIP_KERNEL_SPM_IRQ0_HANDLER     0xC2000222U
+#define MTK_SIP_KERNEL_SPM_VCOREFS_ARGS     0xC2000226U
 #define MTK_SIP_KERNEL_SPM_ARGS             0xC200022AU
 #define MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS 0xC200022BU
+
+#define VCOREFS_SMC_CMD_0                   0U
+#define VCOREFS_SMC_CMD_1                   1U
 
 #define SPM_PWR_CTRL_SUSPEND                0x11U
 #define PW_WAKE_SRC                         12U
@@ -147,6 +151,31 @@ static unsigned long mt6765_spm_fw_status(void)
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS,
 		      0, 0, 0, 0, 0, 0, 0, &res);
 	return res.a0;
+}
+
+/*
+ * BL31 can report fw_status 1 (PCM loaded, not kicked).  The stock 4.19
+ * vcorefs path runs VCOREFS_SMC_CMD_0 then CMD_1 after selecting the PCM
+ * index; without that, the gate stays closed and reg15 remains zero.
+ * This only initializes the firmware.  It does not enable true SPM suspend
+ * and does not change the default Hybrid path.
+ */
+static unsigned long mt6765_spm_kick_pcm(u32 idx, u32 flags)
+{
+	struct arm_smccc_res res;
+	u32 reg15 = 0;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SPMFW_IDX,
+		      idx, 0, 0, 0, 0, 0, &res);
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_VCOREFS_ARGS,
+		      VCOREFS_SMC_CMD_0, 0, 0, 0, 0, 0, 0, &res);
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_VCOREFS_ARGS,
+		      VCOREFS_SMC_CMD_1, flags, 0, 0, 0, 0, 0, &res);
+	if (spm_base)
+		reg15 = readl_relaxed(spm_base + SPM_PCM_REG15_DATA);
+	pr_info("kick PCM(idx=%u flags=0x%x) -> reg15=0x%08x\n",
+		idx, flags, reg15);
+	return mt6765_spm_fw_status();
 }
 
 static void mt6765_spm_pcm_wdt(bool enable)
@@ -654,6 +683,7 @@ static int __init mt6765_spm_suspend_init(void)
 {
 	struct arm_smccc_res res;
 	unsigned long st;
+	u32 reg15 = 0;
 	int ret;
 
 	spm_base = ioremap(BF61_SPM_PHYS_BASE, BF61_SPM_REG_SIZE);
@@ -677,6 +707,23 @@ static int __init mt6765_spm_suspend_init(void)
 	st = mt6765_spm_fw_status();
 	pr_info("init: BL31 spmfw status=%lu, pcm_idx=%u\n", st, BF61_SPMFW_IDX);
 
+	if (st == 1) {
+		/* Stock 4.19: RUN_COMMON_SCENARIO | DIS_VCORE_DVS/DFS. */
+		st = mt6765_spm_kick_pcm(BF61_SPMFW_IDX, 0x418);
+		reg15 = readl_relaxed(spm_base + SPM_PCM_REG15_DATA);
+		if (st != 2 || reg15 == 0) {
+			pr_info("stock vcorefs not ready (fw=%lu reg15=0x%08x); retry #60 suspend flags\n",
+				st, reg15);
+			st = mt6765_spm_kick_pcm(BF61_SPMFW_IDX, spm_pcm_flags);
+		}
+		pr_info("kick result: fw_status=%lu\n", st);
+	}
+
+	if (st == 2) {
+		reg15 = readl_relaxed(spm_base + SPM_PCM_REG15_DATA);
+		pr_info("SPM ready: reg15=0x%08x\n", reg15);
+	}
+
 	if (st == 2) {
 		/* Hardware GIC INTIDs, not Linux virqs. */
 		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SET_WAKEUP_IRQ,
@@ -694,9 +741,9 @@ static int __init mt6765_spm_suspend_init(void)
 	 * Hybrid remains the boot default, and a missing IRQ0 mapping or a
 	 * non-ready BL31 firmware keeps this gate closed.
 	 */
-	spm_ready = (st == 2 && spm_irq > 0);
-	pr_info("true SPM gate: %s (fw=%lu irq=%d)\n",
-		spm_ready ? "ready" : "closed", st, spm_irq);
+	spm_ready = (st == 2 && spm_irq > 0 && reg15 != 0);
+	pr_info("true SPM gate: %s (fw=%lu irq=%d reg15=0x%08x)\n",
+		spm_ready ? "ready" : "closed", st, spm_irq, reg15);
 
 	spm_kobj = kobject_create_and_add("mt6765_spm", kernel_kobj);
 	if (spm_kobj) {

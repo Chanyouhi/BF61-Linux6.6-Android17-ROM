@@ -33,7 +33,12 @@
 	sleep: sleep@10006000 {
 		compatible = "mediatek,mt6765-sleep", "mediatek,sleep";
 		reg = <0 0x10006000 0 0x1000>;
-		interrupt-parent = <&gic>;
+		/*
+		 * ARM GIC does not directly accept IRQ_TYPE_LEVEL_LOW; BF61
+		 * routes low-level SPIs through the MediaTek sysirq polarity
+		 * inverter, exactly like the musb node.
+		 */
+		interrupt-parent = <&sysirq>;
 		interrupts = <GIC_SPI 181 IRQ_TYPE_LEVEL_LOW>;
 		status = "okay";
 	};
