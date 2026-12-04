@@ -105,6 +105,7 @@
 #define SPM_SW_DEBUG                        0x604
 #define SPM_SW_RSV_0                        0x608
 #define SPM_SW_RSV_2                        0x610
+#define SPM_PASR_DPD_0                      0x630
 #define WDT_LATCH_SPARE0_FIX                0x780
 
 /* BF61 SSPM mbox1 (SPM_SUSPEND pin, IPI ID 6, slot 2, 8 words). */
@@ -123,7 +124,7 @@
 #define BF61_SSPM_WORDS                     8U
 #define BF61_SSPM_CMD_SUSPEND               0U
 #define BF61_SSPM_CMD_RESUME                1U
-#define BF61_SSPM_TIMEOUT_MS                20U
+#define BF61_SSPM_TIMEOUT_MS                500U
 
 #define PCM_WDT_TIMEOUT_SEC                 30U
 #define PCM_WDT_TIMEOUT                     (PCM_WDT_TIMEOUT_SEC * 32768U)
@@ -185,6 +186,7 @@ static int spm_s1_level;
 static u32 spm_timer_sec = 2U;
 static u32 spm_resource_req;
 static bool spm_use_psci_deep;
+static bool spm_use_cmd2;
 static bool spm_ready;
 static int spm_irq = -1;
 static unsigned long spm_irq_count;
@@ -201,6 +203,7 @@ static u32 spm_last_reg13;
 static u32 spm_last_reg15;
 static u32 spm_last_timer_out;
 static u32 spm_last_wdt_out;
+static u32 spm_last_pasr_dpd0;
 static u32 spm_last_idle_sta;
 static u32 spm_last_req_sta;
 static u32 spm_last_debug_flag;
@@ -508,6 +511,7 @@ static void mt6765_spm_snapshot_wake_status(void)
 	spm_last_wake_misc = readl_relaxed(spm_base + SPM_WAKEUP_MISC);
 	spm_last_timer_out = readl_relaxed(spm_base + PCM_TIMER_OUT);
 	spm_last_wdt_out = readl_relaxed(spm_base + PCM_WDT_OUT);
+	spm_last_pasr_dpd0 = readl_relaxed(spm_base + SPM_PASR_DPD_0);
 	spm_last_reg13 = readl_relaxed(spm_base + SPM_PCM_REG13_DATA);
 	spm_last_reg15 = readl_relaxed(spm_base + SPM_PCM_REG15_DATA);
 	spm_last_idle_sta = readl_relaxed(spm_base + SUBSYS_IDLE_STA);
@@ -733,8 +737,9 @@ static int mt6765_spm_dry_run(int step)
 			      0, 0, 0, 0, 0, 0, &res);
 		mt6765_spm_blackbox("cmd3-after");
 	} else if (step == 6) {
-		u32 flags = spm_pcm_flags | SPM_FLAG_DIS_CPU_PDN;
+		u32 flags = spm_pcm_flags & ~SPM_FLAG_DIS_CPU_PDN;
 
+		pr_info("dry6: PSCI flags=0x%08x (DIS_CPU_PDN cleared)\n", flags);
 		mt6765_spm_suspend_args(flags, spm_pcm_flags1, timer_val);
 		mt6765_spm_blackbox("psci6-before");
 		ret = psci_cpu_suspend_enter(BF61_PSCI_SUSPEND_STATE);
@@ -757,10 +762,109 @@ out_wdt:
 	return ret;
 }
 
+static int mt6765_spm_enter_cmd2(void)
+{
+	bool sspm_suspended = false;
+	u32 timer_val, flags;
+	int ret;
+
+	if (!spm_ready)
+		return -EAGAIN;
+
+	if (spm_dry_step)
+		return mt6765_spm_dry_run(spm_dry_step);
+
+	if (mtk_psci_cluster_pdn_skip) {
+		pr_err("refusing spm_cmd2: psci_cluster_pdn_skip=1 leaves CPU1..7/cluster1 powered\n");
+		return -EAGAIN;
+	}
+
+	if (num_online_cpus() != 1) {
+		pr_err("refusing spm_cmd2: %u CPUs online\n", num_online_cpus());
+		return -EAGAIN;
+	}
+
+	if (mt6765_spm_fw_status() != 2) {
+		pr_err("refusing spm_cmd2: SPM firmware is not ready\n");
+		return -EAGAIN;
+	}
+
+	spm_last_pwr_sta = readl_relaxed(spm_base + SPM_PWR_STATUS);
+	if (spm_last_pwr_sta & BF61_PWR_STATUS_CPU1_7_CLUSTER1) {
+		pr_err("refusing spm_cmd2: CPU1..7/cluster1 still powered (pwr=0x%08x)\n",
+		       spm_last_pwr_sta);
+		return -EAGAIN;
+	}
+
+	/*
+	 * cmd2 is the stock !is_cpu_pdn path: CPU0 must stay on, so force
+	 * DIS_CPU_PDN=1 on top of the selected L0..L14 flags.
+	 */
+	flags = spm_pcm_flags | SPM_FLAG_DIS_CPU_PDN;
+	timer_val = spm_timer_sec ? spm_timer_sec * 32768U : PCM_TIMER_MAX;
+
+	pr_info("spm_cmd2 enter: level=%d flags=0x%08x flags1=0x%08x pwr=0x%08x timer=%u\n",
+		spm_s1_level, flags, spm_pcm_flags1, spm_last_pwr_sta,
+		spm_timer_sec);
+
+	mt6765_spm_blackbox("cmd2-mode-enter");
+	mt6765_spm_wdt_arm();
+
+	ret = mt6765_spm_sspm_suspend();
+	if (ret) {
+		pr_err("spm_cmd2: SSPM SPM_SUSPEND failed (%d); aborting\n", ret);
+		goto out;
+	}
+	sspm_suspended = sspm_enable;
+
+	mt6765_spm_suspend_args(flags, spm_pcm_flags1, timer_val);
+
+	mt6765_spm_blackbox("cmd2-before");
+	{
+		struct arm_smccc_res res;
+
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND,
+			      0, 0, 0, 0, 0, 0, &res);
+	}
+	mt6765_spm_blackbox("cmd2-after");
+
+	mt6765_spm_pre_wfi_snapshot();
+	mt6765_spm_blackbox("wfi-before");
+	cpu_do_idle();
+	mt6765_spm_blackbox("wfi-after");
+
+	mt6765_spm_blackbox("cmd3-before");
+	{
+		struct arm_smccc_res res;
+
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND_FINISH,
+			      0, 0, 0, 0, 0, 0, &res);
+	}
+	mt6765_spm_blackbox("cmd3-after");
+
+	mt6765_spm_snapshot_wake_status();
+	spm_last_wr = mt6765_spm_wr_name();
+
+	if (sspm_suspended)
+		mt6765_spm_sspm_resume();
+
+out:
+	mt6765_spm_clear_irq();
+	mt6765_spm_wdt_off();
+
+	spm_last_ret = ret;
+	spm_sleep_count++;
+	pr_info("spm_cmd2 exit #%lu ret=%d wr=%s assert=0x%08x r12=0x%08x timer=0x%08x wdt=0x%08x pasr=0x%08x pwr=0x%08x reg15=0x%08x\n",
+		spm_sleep_count, ret, spm_last_wr, spm_last_assert_pc,
+		spm_last_wake_sta, spm_last_timer_out, spm_last_wdt_out,
+		spm_last_pasr_dpd0, spm_last_pwr_sta, spm_last_reg15);
+	return ret;
+}
+
 static int mt6765_spm_enter_spm(void)
 {
 	bool sspm_suspended = false;
-	u32 timer_val;
+	u32 timer_val, flags;
 	int ret;
 
 	if (!spm_ready)
@@ -829,7 +933,16 @@ static int mt6765_spm_enter_spm(void)
 	}
 	sspm_suspended = sspm_enable;
 
-	mt6765_spm_suspend_args(spm_pcm_flags, spm_pcm_flags1, timer_val);
+	/*
+	 * PSCI state 5 powers CPU0/cluster0 down.  DIS_CPU_PDN=1 is only
+	 * valid for the cmd2 path; forcing it here makes PSCI and PCM fight
+	 * over CPU0.  Always clear bit0 for spm_psci.
+	 */
+	flags = spm_pcm_flags & ~SPM_FLAG_DIS_CPU_PDN;
+	if (flags != spm_pcm_flags)
+		pr_info("spm_psci: cleared DIS_CPU_PDN for CPU0 power-down (flags=0x%08x)\n",
+			flags);
+	mt6765_spm_suspend_args(flags, spm_pcm_flags1, timer_val);
 
 	mt6765_spm_blackbox("pre-wfi-snapshot");
 	mt6765_spm_pre_wfi_snapshot();
@@ -864,6 +977,9 @@ static int mt6765_spm_suspend_enter(suspend_state_t state)
 	if (state != PM_SUSPEND_MEM)
 		return -EINVAL;
 
+	if (spm_use_cmd2)
+		return mt6765_spm_enter_cmd2();
+
 	if (spm_use_psci_deep)
 		return mt6765_spm_enter_spm();
 
@@ -879,7 +995,7 @@ static int mt6765_spm_valid(suspend_state_t state)
 	if (!spm_base || !mcucfg_base)
 		return 0;
 
-	if (!spm_use_psci_deep)
+	if (!spm_use_psci_deep && !spm_use_cmd2)
 		return 1;
 
 	return spm_ready ? 1 : 0;
@@ -895,7 +1011,8 @@ static int mt6765_spm_begin(suspend_state_t state)
 	 * precondition is checked in ->enter() after suspend_enter() has
 	 * frozen them.  Here we only reject a firmware that is not ready.
 	 */
-	if (spm_use_psci_deep && (!spm_ready || mt6765_spm_fw_status() != 2))
+	if ((spm_use_psci_deep || spm_use_cmd2) &&
+	    (!spm_ready || mt6765_spm_fw_status() != 2))
 		return -EAGAIN;
 
 	return 0;
@@ -903,15 +1020,25 @@ static int mt6765_spm_begin(suspend_state_t state)
 
 static int mt6765_spm_prepare(void)
 {
-	if (spm_use_psci_deep && mtk_psci_cluster_pdn_skip &&
+	mt6765_spm_blackbox("prepare");
+
+	if ((spm_use_psci_deep || spm_use_cmd2) &&
+	    mtk_psci_cluster_pdn_skip &&
 	    !(spm_dry_step >= 1 && spm_dry_step <= 4)) {
-		pr_err("refusing spm_psci: psci_cluster_pdn_skip=1 is not a valid S1 state\n");
+		pr_err("refusing S1: psci_cluster_pdn_skip=1 is not valid\n");
 		return -EBUSY;
 	}
 
-	if (spm_use_psci_deep &&
-	    (!spm_ready || mt6765_spm_fw_status() != 2 || pm_wakeup_pending()))
+	if ((spm_use_psci_deep || spm_use_cmd2) &&
+	    (!spm_ready || mt6765_spm_fw_status() != 2)) {
+		pr_err("prepare: SPM not ready\n");
 		return -EBUSY;
+	}
+
+	if ((spm_use_psci_deep || spm_use_cmd2) && pm_wakeup_pending()) {
+		pr_info("prepare: pm_wakeup_pending=1, aborting suspend\n");
+		return -EBUSY;
+	}
 
 	return 0;
 }
@@ -980,11 +1107,12 @@ static ssize_t regs_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 char *buf)
 {
 	return sysfs_emit(buf,
-			  "irq_sta=0x%08x wake_sta=0x%08x wake_ext=0x%08x wake_misc=0x%08x r12=0x%08x r12_ext=0x%08x r13=0x%08x r15=0x%08x timer_out=0x%08x wdt_out=0x%08x assert_pc=0x%08x idle=0x%08x req=0x%08x dbg=0x%08x dbg1=0x%08x event=0x%08x pwr=0x%08x pwr2=0x%08x\n",
+			  "irq_sta=0x%08x wake_sta=0x%08x wake_ext=0x%08x wake_misc=0x%08x r12=0x%08x r12_ext=0x%08x r13=0x%08x r15=0x%08x timer_out=0x%08x wdt_out=0x%08x pasr=0x%08x assert_pc=0x%08x idle=0x%08x req=0x%08x dbg=0x%08x dbg1=0x%08x event=0x%08x pwr=0x%08x pwr2=0x%08x\n",
 			  spm_last_isr, spm_last_wake_sta, spm_last_wake_ext_sta,
 			  spm_last_wake_misc, spm_last_rsv0, spm_last_rsv2,
 			  spm_last_reg13, spm_last_reg15, spm_last_timer_out,
-			  spm_last_wdt_out, spm_last_assert_pc,
+			  spm_last_wdt_out, spm_last_pasr_dpd0,
+			  spm_last_assert_pc,
 			  spm_last_idle_sta, spm_last_req_sta,
 			  spm_last_debug_flag, spm_last_debug_flag1,
 			  spm_last_event_reg, spm_last_pwr_sta,
@@ -1052,15 +1180,21 @@ static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	char wake_names[512];
 	char wake_ext_names[512];
+	const char *mode = spm_use_cmd2 ? "spm_cmd2" :
+			   (spm_use_psci_deep ? "spm_psci" : "hybrid");
+	u32 off26m = 0;
 
 	mt6765_spm_wake_decode(spm_last_wake_sta, wake_names,
 			       sizeof(wake_names));
 	mt6765_spm_wake_decode(spm_last_wake_ext_sta, wake_ext_names,
 			       sizeof(wake_ext_names));
+	if (spm_last_timer_out)
+		off26m = (u32)(100ULL * spm_last_pasr_dpd0 /
+			       spm_last_timer_out);
 
 	return sysfs_emit(buf,
-			  "mode=%s count=%lu ret=%d wr=%s assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu pre_pwr=0x%08x r12_names=%s r12_ext_names=%s\n",
-			  spm_use_psci_deep ? "spm_psci" : "hybrid",
+			  "mode=%s count=%lu ret=%d wr=%s assert_pc=0x%08x pwr=0x%08x pwr2=0x%08x wake=0x%08x ext=0x%08x misc=0x%08x rsv0=0x%08x rsv2=0x%08x reg13=0x%08x reg15=0x%08x timer=0x%08x wdt=0x%08x isr=0x%08x irq_count=%lu pre_pwr=0x%08x pasr=0x%08x off26m=%u%% r12_names=%s r12_ext_names=%s\n",
+			  mode,
 			  spm_sleep_count, spm_last_ret, spm_last_wr,
 			  spm_last_assert_pc,
 			  spm_last_pwr_sta, spm_last_pwr_sta2,
@@ -1068,14 +1202,18 @@ static ssize_t last_wake_show(struct kobject *kobj, struct kobj_attribute *attr,
 			  spm_last_wake_misc, spm_last_rsv0, spm_last_rsv2,
 			  spm_last_reg13, spm_last_reg15, spm_last_timer_out,
 			  spm_last_wdt_out, spm_last_isr, spm_irq_count,
-			  spm_last_pre_wfi_pwr, wake_names, wake_ext_names);
+			  spm_last_pre_wfi_pwr, spm_last_pasr_dpd0, off26m,
+			  wake_names, wake_ext_names);
 }
 static struct kobj_attribute last_wake_attr = __ATTR_RO(last_wake);
 
 static ssize_t mode_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 char *buf)
 {
-	return sysfs_emit(buf, "%s\n", spm_use_psci_deep ? "spm_psci" : "hybrid");
+	const char *mode = spm_use_cmd2 ? "spm_cmd2" :
+			   (spm_use_psci_deep ? "spm_psci" : "hybrid");
+
+	return sysfs_emit(buf, "%s\n", mode);
 }
 
 static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -1086,12 +1224,14 @@ static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 	mutex_lock(&spm_mode_lock);
 	if (sysfs_streq(buf, "hybrid")) {
 		spm_use_psci_deep = false;
+		spm_use_cmd2 = false;
 		mtk_psci_cluster_pdn_skip = false;
 	} else if (sysfs_streq(buf, "spm_psci")) {
 		if (!spm_ready) {
 			ret = -EPERM;
 		} else {
 			spm_use_psci_deep = true;
+			spm_use_cmd2 = false;
 			/*
 			 * S1 requires CPU1..7/cluster1 to be SPMC-powered-off
 			 * by the MTK C3 path; otherwise BL31's PCM waits for a
@@ -1101,6 +1241,21 @@ static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
 			if (mtk_psci_cluster_pdn_skip)
 				pr_warn("spm_psci: clearing psci_cluster_pdn_skip (must be 0 for S1)\n");
 			mtk_psci_cluster_pdn_skip = false;
+			if (spm_pcm_flags & SPM_FLAG_DIS_CPU_PDN)
+				pr_warn("spm_psci: bit0 DIS_CPU_PDN is set; PSCI enter will clear it for CPU0 power-down\n");
+		}
+	} else if (sysfs_streq(buf, "spm_cmd2")) {
+		if (!spm_ready) {
+			ret = -EPERM;
+		} else {
+			spm_use_psci_deep = false;
+			spm_use_cmd2 = true;
+			if (mtk_psci_cluster_pdn_skip)
+				pr_warn("spm_cmd2: clearing psci_cluster_pdn_skip (must be 0)\n");
+			mtk_psci_cluster_pdn_skip = false;
+			pr_info("spm_cmd2: effective flags=0x%08x flags1=0x%08x (DIS_CPU_PDN forced)\n",
+				(u32)(spm_pcm_flags | SPM_FLAG_DIS_CPU_PDN),
+				spm_pcm_flags1);
 		}
 	} else {
 		ret = -EINVAL;
