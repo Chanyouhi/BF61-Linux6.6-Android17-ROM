@@ -9,6 +9,7 @@
 #define pr_fmt(fmt) "psci: " fmt
 
 #include <linux/init.h>
+#include <linux/export.h>
 #include <linux/of.h>
 #include <linux/smp.h>
 #include <linux/delay.h>
@@ -21,6 +22,14 @@
 #include <asm/cpu_ops.h>
 #include <asm/errno.h>
 #include <asm/smp_plat.h>
+
+/*
+ * BF61: Hybrid mode wants the MTK SPMC core/cluster power-down SMCs so that
+ * CPU1..7 and Cluster 1 really enter the powered-off state.  True-SPM tests
+ * can set this to true to isolate the SPM PCM from C3 Cluster1 PDN.
+ */
+bool mtk_psci_cluster_pdn_skip;
+EXPORT_SYMBOL_GPL(mtk_psci_cluster_pdn_skip);
 
 static int __init cpu_psci_cpu_init(unsigned int cpu)
 {
@@ -103,12 +112,26 @@ static int cpu_psci_cpu_kill(unsigned int cpu)
 			 * after AFFINITY_LEVEL_OFF so subsequent PSCI_CPU_ON produces
 			 * a real SPMC 0->1 power-on reset edge.
 			 */
-			if (of_machine_is_compatible("mediatek,mt6765") ||
-			    of_machine_is_compatible("mediatek,mt6762")) {
+			if ((of_machine_is_compatible("mediatek,mt6765") ||
+			     of_machine_is_compatible("mediatek,mt6762")) &&
+			    !mtk_psci_cluster_pdn_skip) {
 				struct arm_smccc_res smc_res;
-				unsigned int cluster = cpu / 4;
-				unsigned int c, first = cluster * 4;
+				unsigned int cluster;
+				unsigned int c, first;
 				bool cluster_busy = false;
+
+				if (cpu >= 8) {
+					pr_err("CPU%d is outside MT6765 cluster map\n", cpu);
+					return -EINVAL;
+				}
+
+				cluster = cpu / 4;
+				if (cluster > 1) {
+					pr_err("CPU%d maps to invalid cluster %u\n",
+					       cpu, cluster);
+					return -EINVAL;
+				}
+				first = cluster * 4;
 
 				arm_smccc_smc(0xC2000212UL, cpu, 0, 0, 0, 0, 0, 0, &smc_res);
 				for (c = first; c < first + 4; c++) {
