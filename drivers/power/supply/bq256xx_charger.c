@@ -242,6 +242,7 @@ struct bq256xx_device {
 	struct notifier_block usb_nb;
 	struct work_struct usb_work;
 	struct delayed_work poll_work;
+	bool force_update;
 	unsigned long usb_event;
 
 	char model_name[I2C_NAME_SIZE];
@@ -1400,10 +1401,12 @@ static void bq256xx_poll_work(struct work_struct *work)
 	int ret;
 
 	ret = bq256xx_get_state(bq, &state);
-	if (!ret && bq256xx_state_changed(bq, &state)) {
+	if (!ret && (READ_ONCE(bq->force_update) ||
+		     bq256xx_state_changed(bq, &state))) {
 		mutex_lock(&bq->lock);
 		bq->state = state;
 		mutex_unlock(&bq->lock);
+		WRITE_ONCE(bq->force_update, false);
 
 		power_supply_changed(bq->charger);
 		if (!IS_ERR_OR_NULL(bq->battery))
@@ -2046,10 +2049,34 @@ static int bq256xx_suspend(struct device *dev)
 static int bq256xx_resume(struct device *dev)
 {
 	struct bq256xx_device *bq = dev_get_drvdata(dev);
+	int ret;
 
-	if (bq && !bq->client->irq)
+	if (!bq)
+		return 0;
+
+	/*
+	 * BF61 uses an ETA696x charger behind the BQ25601-compatible
+	 * status/control subset.  After resume the charger may have lost
+	 * its control registers even though regmap still has them cached.
+	 * Push the cached controls back and force one status refresh so a
+	 * recovered charger is not left invisible to the battery service.
+	 */
+	regcache_mark_dirty(bq->regmap);
+	ret = regcache_sync(bq->regmap);
+	if (ret)
+		dev_warn_ratelimited(bq->dev,
+				     "resume regcache sync failed: %d\n", ret);
+
+	if (!bq->client->irq) {
+		WRITE_ONCE(bq->force_update, true);
 		queue_delayed_work(system_power_efficient_wq, &bq->poll_work,
 				   msecs_to_jiffies(250));
+	} else {
+		power_supply_changed(bq->charger);
+		if (!IS_ERR_OR_NULL(bq->battery))
+			power_supply_changed(bq->battery);
+	}
+
 	return 0;
 }
 
