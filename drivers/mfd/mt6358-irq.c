@@ -18,6 +18,20 @@
 
 #define MTK_PMIC_REG_WIDTH 16
 
+/*
+ * Wave 5 tried to propagate the PMIC child wake to EINT144 directly from
+ * irq_set_wake().  That callback runs with desc->lock held (atomic), so
+ * taking chip->irqlock again and calling enable_irq_wake() there is
+ * invalid.  Keep the propagation off by default; the bookkeeping is done
+ * in irq_set_wake() and the actual parent call is deferred to
+ * pmic_irq_sync_unlock(), which runs after desc->lock is dropped.
+ */
+static bool mt6358_propagate_eint_wake;
+module_param_named(propagate_eint_wake, mt6358_propagate_eint_wake,
+		   bool, 0644);
+MODULE_PARM_DESC(propagate_eint_wake,
+		 "Propagate PMIC child wake to EINT144 (default: 0)");
+
 static const struct irq_top_t mt6357_ints[] = {
 	MT6357_TOP_GEN(BUCK),
 	MT6357_TOP_GEN(LDO),
@@ -97,6 +111,64 @@ static void pmic_irq_lock(struct irq_data *data)
 	mutex_lock(&chip->irqlock);
 }
 
+/*
+ * Called from pmic_irq_sync_unlock() after desc->lock has been dropped;
+ * chip->irqlock is still held by pmic_irq_lock().  This is process
+ * context, so irq_set_irq_wake() on the top-level EINT is allowed.
+ */
+static void mt6358_sync_eint_wake(struct mt6397_chip *chip)
+{
+	struct pmic_irq_data *irqd = chip->irq_data;
+	int ret;
+
+	if (!irqd->wake_dirty)
+		return;
+	irqd->wake_dirty = false;
+
+	if (!mt6358_propagate_eint_wake) {
+		if (irqd->eint_wake_enabled) {
+			ret = irq_set_irq_wake(chip->irq, 0);
+			if (ret) {
+				dev_warn(chip->dev,
+					 "mt6358-irq: EINT wake disable failed (irq=%d, ret=%d)\n",
+					 chip->irq, ret);
+			} else {
+				irqd->eint_wake_enabled = false;
+				dev_info(chip->dev,
+					 "mt6358-irq: EINT wake disabled (irq=%d, param=0)\n",
+					 chip->irq);
+			}
+		}
+		return;
+	}
+
+	if (irqd->wake_count && !irqd->eint_wake_enabled) {
+		ret = irq_set_irq_wake(chip->irq, 1);
+		if (ret) {
+			dev_warn(chip->dev,
+				 "mt6358-irq: EINT wake enable failed (irq=%d, ret=%d)\n",
+				 chip->irq, ret);
+		} else {
+			irqd->eint_wake_enabled = true;
+			dev_info(chip->dev,
+				 "mt6358-irq: EINT wake enabled (irq=%d, count=%u)\n",
+				 chip->irq, irqd->wake_count);
+		}
+	} else if (!irqd->wake_count && irqd->eint_wake_enabled) {
+		ret = irq_set_irq_wake(chip->irq, 0);
+		if (ret) {
+			dev_warn(chip->dev,
+				 "mt6358-irq: EINT wake disable failed (irq=%d, ret=%d)\n",
+				 chip->irq, ret);
+		} else {
+			irqd->eint_wake_enabled = false;
+			dev_info(chip->dev,
+				 "mt6358-irq: EINT wake disabled (irq=%d)\n",
+				 chip->irq);
+		}
+	}
+}
+
 static void pmic_irq_sync_unlock(struct irq_data *data)
 {
 	unsigned int i, top_gp, gp_offset, en_reg, int_regs, shift;
@@ -125,6 +197,8 @@ static void pmic_irq_sync_unlock(struct irq_data *data)
 
 		irqd->cache_hwirq[i] = irqd->enable_hwirq[i];
 	}
+
+	mt6358_sync_eint_wake(chip);
 	mutex_unlock(&chip->irqlock);
 }
 
@@ -140,46 +214,28 @@ static void pmic_irq_sync_unlock(struct irq_data *data)
  *
  * Explicitly enable/disable wake on the top-level PMIC IRQ instead.  The
  * first wake-enabled child owns the top-level IRQ; the last one releases
- * it, so RTC and key wake can coexist.
+ * it, so RTC and key wake can coexist.  The actual irq_set_irq_wake() is
+ * deferred to pmic_irq_sync_unlock(), which runs in process context after
+ * the child desc->lock is dropped.
  */
 static int mt6358_irq_set_wake(struct irq_data *data, unsigned int on)
 {
 	struct mt6397_chip *chip = irq_data_get_irq_chip_data(data);
 	struct pmic_irq_data *irqd = chip->irq_data;
-	int ret = 0;
 
-	mutex_lock(&chip->irqlock);
-	if (on) {
-		if (!irqd->wake_count) {
-			ret = enable_irq_wake(chip->irq);
-			if (ret) {
-				dev_warn(chip->dev,
-					 "mt6358-irq: EINT wake enable failed (irq=%d, hwirq=%lu, ret=%d)\n",
-					 chip->irq, data->hwirq, ret);
-			} else {
-				irqd->eint_wake_enabled = true;
-				dev_info(chip->dev,
-					 "mt6358-irq: EINT wake enabled (irq=%d, hwirq=%lu, count=%u)\n",
-					 chip->irq, data->hwirq,
-					 irqd->wake_count + 1);
-			}
-		}
-		if (!ret)
-			irqd->wake_count++;
-	} else {
-		if (irqd->wake_count)
-			irqd->wake_count--;
-		if (!irqd->wake_count && irqd->eint_wake_enabled) {
-			disable_irq_wake(chip->irq);
-			irqd->eint_wake_enabled = false;
-			dev_info(chip->dev,
-				 "mt6358-irq: EINT wake disabled (irq=%d)\n",
-				 chip->irq);
-		}
-	}
-	mutex_unlock(&chip->irqlock);
+	/*
+	 * Atomic context: irq_set_irq_wake() calls this under desc->lock.
+	 * Only update the bookkeeping here; mt6358_sync_eint_wake() will do
+	 * the actual parent EINT call from pmic_irq_sync_unlock(), where
+	 * desc->lock is already dropped.
+	 */
+	if (on)
+		irqd->wake_count++;
+	else if (irqd->wake_count)
+		irqd->wake_count--;
 
-	return ret;
+	irqd->wake_dirty = true;
+	return 0;
 }
 
 static struct irq_chip mt6358_irq_chip = {
@@ -304,6 +360,10 @@ int mt6358_irq_init(struct mt6397_chip *chip)
 
 	mutex_init(&chip->irqlock);
 	irqd = chip->irq_data;
+	dev_info(chip->dev,
+		 "mt6358-irq: EINT wake propagation %s (propagate_eint_wake=%d)\n",
+		 mt6358_propagate_eint_wake ? "enabled" : "disabled",
+		 mt6358_propagate_eint_wake);
 	irqd->enable_hwirq = devm_kcalloc(chip->dev,
 					  irqd->num_pmic_irqs,
 					  sizeof(*irqd->enable_hwirq),
