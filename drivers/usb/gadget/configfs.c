@@ -302,6 +302,20 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 		kfree(name);
 	} else {
 		if (gi->composite.gadget_driver.udc_name) {
+			/*
+			 * BF61: Android re-applies sys.usb.config after a failed
+			 * suspend and writes the same UDC name again.  The gadget
+			 * is still bound to that exact UDC, so treating the write
+			 * as busy only causes a spurious re-enumeration storm.
+			 * Keep "none"/empty as the only unbind path; make the
+			 * same-name re-bind idempotent.
+			 */
+			if (gi->composite.gadget_driver.is_bound &&
+			    !strcmp(name, gi->composite.gadget_driver.udc_name)) {
+				kfree(name);
+				mutex_unlock(&gi->lock);
+				return len;
+			}
 			ret = -EBUSY;
 			goto err;
 		}
