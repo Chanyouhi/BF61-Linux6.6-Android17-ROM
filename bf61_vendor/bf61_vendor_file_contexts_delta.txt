@@ -1,0 +1,2 @@
+# Appended to /vendor/etc/selinux/vendor_file_contexts
+/dev/bf61_haptic	u:object_r:audio_device:s0
