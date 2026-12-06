@@ -650,11 +650,23 @@ enum {
 				SNDRV_PCM_RATE_CONTINUOUS |\
 				SNDRV_PCM_RATE_8000_192000)
 
+#include <linux/mutex.h>
+
+struct class;
+struct device;
+struct extcon_dev;
+
 /* codec private structure */
 struct mt6357_priv {
 	struct device *dev;
 	struct regmap *regmap;
 	bool pull_down_needed;
 	int hp_channel_number;
+	struct extcon_dev *jack_edev;
+	struct class *switch_class;
+	struct device *switch_dev;
+	int accdet_eint0_irq;
+	bool jack_plugged;
+	struct mutex jack_lock;
 };
 #endif

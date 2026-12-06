@@ -1,211 +1,210 @@
-# Famue BF61 — Linux 6.6.163 LTS Kernel & Android 17 ROM
+# Famue BF61 — Linux 6.6.163 LTS + Android 17 (LineageOS 24)
 
 <p align="center">
-  <a href="#中文说明"><b>中文说明</b></a> | <a href="#english-documentation"><b>English Documentation</b></a>
+  <b>简体中文</b> | <a href="#english">English</a>
 </p>
 
-[![Kernel](https://img.shields.io/badge/Linux-6.6.163%20LTS-blue)](https://kernel.org/)
-[![Android](https://img.shields.io/badge/Android-17%20(LineageOS%2024.0)-brightgreen)](https://lineageos.org/)
-[![SELinux](https://img.shields.io/badge/SELinux-Enforcing-success)](#功能支持矩阵)
-[![License](https://img.shields.io/badge/License-GPL--2.0--only%20%2F%20Apache--2.0-orange)](LICENSE)
+将 **梵沐 (Famue) BF61 64GB 尊享版**（联发科 MT6762 / MT6765，原厂 Linux 4.19 + Android 14）完整升级至 **Linux 6.6.163 LTS + Android 17 (LineageOS 24)** 的完整内核源码、自研纯 C 硬件抽象层（HAL）、Bootloader 快捷键补丁与刷机发布包。
+
+> ⚠️ **刷机风险提示 / Disclaimer**
+> 刷机有风险，请务必在操作前通过 `mtkclient` 备份您的原机分区（尤其是 `nvram`、`nvdata`、`proinfo`、`boot_a`、`vendor_a`、`lk_a`）。本仓库与发布包**不包含**任何设备隐私分区或个人签名私钥。
 
 ---
 
-## 中文说明
+## 硬件规格与适配状态
 
-面向 **梵沐（Famue）BF61 64GB 尊享版（MediaTek MT6762 / MT6765）** 的主线化 **Linux 6.6.163 LTS** 内核移植、全自研纯 C 硬件抽象层（HAL）、SELinux `Enforcing` 适配、`lk_a` 按键 Fastboot 补丁及完整 Android 17 刷机方案。
-
-> **免责声明与安全提示**：刷机有风险，操作前请务必使用 `mtkclient` 备份你自己的原厂分区（尤其是 `preloader`、`lk_a`、`boot_a`、`dtbo_a`、`vendor_a`、`vbmeta*`、`nvram`、`nvdata`、`proinfo`）。**切勿将个人机子的 `nvram`/`nvdata`/`proinfo`/`userdata` 分发给他人，刷完后请勿回锁 Bootloader。**
-
-### 目标硬件规格
-
-| 硬件项 | 参数 |
-|---|---|
-| **设备型号** | 梵沐（Famue）BF61 64GB 尊享版（纯 Wi-Fi MP4 播放器） |
-| **SoC** | MediaTek MT6762 / MT6765（8× ARM Cortex-A53） |
-| **内存 / 存储** | 4 GB LPDDR3-1866 / 64 GB eMMC |
-| **屏幕与触控** | 480×800 MIPI-DSI TDDI（`AXS15260 / ST7701S`） |
-| **GPU** | Imagination PowerVR Rogue GE8320（`BVNC 22.87.104.18`） |
-| **重力传感器** | MiraMEMS `MSA311-13`（I2C1 `@0x62`） |
-| **无线芯片** | MediaTek `MT6631`（Wi-Fi + Bluetooth + FM） |
-| **电源与音频** | MediaTek `MT6357` PMIC / Codec + `BQ256xx` 充电管理 |
-
-### 相比原厂系统（Linux 4.19 + Android 14）的核心升级
-
-1. **内核跨代升级（4.19 → Linux 6.6.163 LTS）**
-   - 完整原生 eBPF，Android 17 全部网络/内存/GPU BPF 全量启用；
-   - **S6 硬件级真休眠（`spm_psci` + `L10-ddr-sref`）**：息屏后 8 核 + 双簇断电、DDR 自刷新，Wi-Fi/蓝牙常开下电源键与 RTC 唤醒 100% 稳定；
-   - **SELinux `Enforcing` 强制模式** + `loglevel=1`（开机不黑屏，且 `fastbootd` 界面不被内核日志刷屏覆盖）。
-2. **自研 5 套纯 C Bionic HAL（通用兼容 Android 14–17 GSI）**
-   - `bf61_hals/sensors_mt6765_iio.c`：Linux 6.6 IIO `MSA311-13` 重力感应 HAL，实机三轴标定，竖屏/左右横屏旋转 100% 准确；
-   - `bf61_hals/audio_primary_mt6765.c` + `m7_wav_tables.h`：48kHz 16-bit 扬声器音频 + `/dev/bf61_haptic` 独立低频脉冲模拟震动（与闹钟音量完全解耦，插入 3.5mm 有线耳机时双路径自动屏蔽震动护耳）；
-   - `bf61_hals/audio_bluetooth_bf61.c`：蓝牙音频 HAL；
-   - `bf61_hals/hwcomposer_drm.c`：Linux 6.6 DRM/KMS 显示合成器 HAL；
-   - `bf61_hals/power_aidl_bf61.c`：仅 66 KB 的原生 AIDL `android.hardware.power` v2 HAL（内存仅 4.8 MB，彻底消除 `mtkpower@impl: [setMode] unknown type` 报错）。
-3. **底层清理与 Bootloader 救砖增强**
-   - 禁用无用的 `AAL` 服务（`pq-2-2`），彻底消除每 5 秒一次的 `/dev/mtk_disp_mgr` 报错与后台唤醒；
-   - `lk_a` 1 字节补丁（`bf61_vendor/make_lk_patch.py`）：拔线按「音量加+电源」直达 Fastboot，「音量减+电源」直达 Recovery；
-   - 完整 `Enforcing` SELinux 策略已通过 Android 17 原生 `/system/bin/secilc` 校验，0 崩溃。
-
-### 功能支持矩阵
-
-| 模块 | 状态 | 说明 |
-|---|---|---|
-| 显示与触控（DRM/KMS + PowerVR GE8320） | ✅ 正常 | 480×800 流畅渲染，背光亮度调节正常 |
-| Wi-Fi (`wlan0`) & 蓝牙 (`A2DP`) | ✅ 正常 | 5 个无线 `.ko` 完整加载，IPv4/IPv6 与蓝牙音频正常 |
-| 重力感应与自动旋转（`MSA311-13`） | ✅ 正常 | IIO 原生 HAL，竖屏/左横/右横 100% 准确 |
-| 扬声器音频 & 独立模拟震动 | ✅ 正常 | 单次清脆震动，与闹钟音量完全解耦 |
-| S6 硬件真休眠（8 核断电 + DDR 自刷新） | ✅ 正常 | `spm_psci` + `L10` + `sspm=0`，Wi-Fi/BT 常开稳定唤醒 |
-| SELinux `Enforcing` 强制模式 | ✅ 正常 | 零崩溃、零硬件 AVC 拦截 |
-| USB（MTP 文件传输 / PTP / ADB / 热点 / MIDI） | ✅ 正常 | `mtk_hal_usb` 权限与内核 ConfigFS 驱动齐全 |
-| 物理按键直达 Fastboot / Recovery | ✅ 正常 | 拔线「音量加+电源」进 Fastboot，「音量减+电源」进 Recovery |
-| P6 26MHz 晶振关断（`sspm=1`） | ⚠️ 暂未启用 | 经矩阵实测与当前 BL31/PCM 固件存在非确定性 WDT 冲突，正式版锁定稳定的 S6（`sspm=0`） |
-| 3.5mm 有线耳机插拔检测（`accdet`） | ⚠️ 待实测 | 路由切换与震动屏蔽代码已完成，待实体有线耳机验证插拔检测 |
-| `system_a` 签名 | ℹ️ 说明 | 基于 LineageOS 24 `test-keys` GSI（已去上层震动钩子）；如需 `release-keys` 可换刷其他 `arm64_ab` GSI |
-
-### 刷机教程（下载 Releases 成品包）
-
-前往 **[Releases](../../releases)** 下载唯一成品包 **`BF61_Linux66_Android17_发布包.zip`**（约 1.93 GB），解压后按下方模式刷入：
-
-| 镜像文件（位于 `images/`） | 目标分区 | 刷入模式 | 刷入工具 |
-|---|---|---|---|
-| `vbmeta_a_disabled.img` | `vbmeta_a` | **BROM 底层模式** | `mtkclient` (`mtk.py`) |
-| `vbmeta_system_a_disabled.img` | `vbmeta_system_a` | **BROM 底层模式** | `mtkclient` (`mtk.py`) |
-| `vbmeta_vendor_a_disabled.img` | `vbmeta_vendor_a` | **BROM 底层模式** | `mtkclient` (`mtk.py`) |
-| `lk_a_volup_fastboot.img` | `lk_a` | **BROM 底层模式** | `mtkclient` (`mtk.py`) |
-| `boot_a.img` | `boot_a` | **BROM** 或 **`fastbootd`** | `mtk.py` 或 `pyfastboot.py` |
-| `vendor_a.img` | `vendor_a` | **`fastbootd` 用户空间模式** | `tools\pyfastboot.py` |
-| `system_a.img` | `system_a` | **`fastbootd` 用户空间模式** | `tools\pyfastboot.py` |
-
-> **提示**：Google 原版 `fastboot.exe` 无法识别 BF61 的 `fastbootd`（`VID_0E8D&PID_201C`），请使用包内 `tools\pyfastboot.py`（需 Windows Python + `pyusb` / `libusb`）。Windows 下使用 `adb.exe` 时设置 `$env:ADB_LIBUSB="1"` 可在「仅充电」模式下免切 MTP 直接连接。
-
-```powershell
-# 第 1 步：BROM 模式（关机按住音量加插 USB）备份原机并解锁 Bootloader
-python mtk.py r lk_a,boot_a,dtbo_a,vbmeta_a,nvram orig_lk_a.img,orig_boot_a.img,orig_dtbo_a.img,orig_vbmeta_a.img,orig_nvram.img
-python mtk.py da seccfg unlock
-
-# 第 2 步：BROM 一次性刷入底层分区
-python mtk.py w vbmeta_a,vbmeta_system_a,vbmeta_vendor_a,lk_a,boot_a images\vbmeta_a_disabled.img,images\vbmeta_system_a_disabled.img,images\vbmeta_vendor_a_disabled.img,images\lk_a_volup_fastboot.img,images\boot_a.img
-python mtk.py reset
-
-# 第 3 步：进 fastbootd（adb reboot fastboot，或音量减+电源进 Recovery 选 Enter fastboot）刷动态分区
-adb kill-server
-python tools\pyfastboot.py cmd getvar:is-userspace
-python tools\pyfastboot.py flash vendor_a images\vendor_a.img
-python tools\pyfastboot.py flash system_a images\system_a.img
-
-# 第 4 步：清空数据并重启（首次双清开机约 4~5 分钟，之后约 55 秒）
-python tools\pyfastboot.py erase userdata
-python tools\pyfastboot.py reboot
-```
-
-- **物理按键速查**：拔线「音量加+电源」→ Bootloader Fastboot；「音量减+电源」→ Recovery；关机按住「音量加」插 USB → BROM 救砖模式。
+| 模块 | 硬件 / 实现 | 状态 | 说明 |
+| :--- | :--- | :---: | :--- |
+| **SoC / 内存** | MediaTek MT6762 / MT6765 (8× A53) / 4GB LPDDR3 | ✅ 正常 | Linux 6.6.163 LTS (`aarch64`) |
+| **屏幕与背光** | 480×800 `AXS15260` MIPI-DSI + PWM 背光 | ✅ 正常 | 60Hz，原生 DRM/KMS + 自研 HWC |
+| **触控屏** | `AXS15260` I2C 五点触控 | ✅ 正常 | 全屏触控与手势正常 |
+| **图形加速 (GPU)** | PowerVR Rogue GE8320 (OpenGL ES 3.2) | ✅ 正常 | 界面合成、动画与 3D 均走硬件 GPU |
+| **Wi-Fi / 蓝牙** | MediaTek MT6631 (2.4GHz / 5GHz + BT) | ✅ 正常 | Wi-Fi 与蓝牙音频均正常 |
+| **扬声器与触感** | MT6357 Codec + 外部功放 + 自研音频 HAL | ✅ 正常 | DL1/DL2 硬件混音 + 扬声器低频触感反馈 |
+| **3.5mm 有线耳机** | MT6357 PMIC `ACCDET EINT0` + `switch/h2w` | ✅ 正常 | 插拔自动切换路由；插入耳机自动静音触感 |
+| **重力感应 / 旋转** | MiraMEMS `MSA311` I2C 加速度计 (IIO) | ✅ 正常 | 自研 IIO Sensor HAL，自动旋转正常 |
+| **电源管理 / 休眠** | MT6765 SPM PSCI 深度休眠 + 自研 AIDL Power HAL | ✅ 正常 | 息屏真休眠、RTC / 电源键秒唤醒 |
+| **充电与电量计** | ETA696x / BQ25601 + MT6357 电量计 | ✅ 正常 | 充电、电量百分比显示正常 |
+| **USB (MTP / ADB)** | MediaTek MUSB (GadgetFS / FunctionFS) | ✅ 正常 | 仅充电 / 文件传输 (MTP) / ADB 可自由切换 |
+| **实体按键进刷机** | `lk_a` 1 字节硬件快捷键补丁 | ✅ 正常 | 拔线 + 音量上+电源进 Fastboot；音量下+电源进 Recovery |
+| **SELinux** | `Enforcing`（强制模式） | ✅ 正常 | 0 拦截运行，完整兼容 Android 17 |
+| **存储与 TF 卡** | 64GB eMMC + 外置 microSD 卡槽 | ✅ 正常 | 均正常挂载读写 |
+| **视频播放说明** | 8 核 NEON 软解 + PowerVR GE8320 GPU 渲染 | ℹ️ 说明 | Linux 6.6 主线无 MT6765 旧版 OMX 硬解，建议用原生 App 播 480P/720P H.264（适配 480×800 屏） |
 
 ---
 
-## English Documentation
+## 快速刷机指南（下载 Release 压缩包）
 
-Mainline-oriented **Linux 6.6.163 LTS** kernel port, pure-C Bionic hardware abstraction layers (HALs), SELinux `Enforcing` bring-up, `lk_a` hardware-key Fastboot patch, and complete **Android 17 (LineageOS 24.0)** flashing package for the **Famue BF61 64GB (MediaTek MT6762 / MT6765)**.
+前往本仓库右侧 **[Releases](https://github.com/Chanyouhi/BF61-Linux6.6-Android17-ROM/releases)** 页面下载最新的 **`BF61_Linux66_Android17_发布包.zip`** 并解压。
 
-> **Disclaimer & Safety**: Always back up your own stock partitions with `mtkclient` (`preloader`, `lk_a`, `boot_a`, `dtbo_a`, `vendor_a`, `vbmeta*`, `nvram`, `nvdata`, `proinfo`) before flashing. **Never share device-specific partitions (`nvram`, `nvdata`, `proinfo`, `userdata`), and do NOT relock the bootloader after flashing.**
+### 发布包内容
+- `images/boot_a.img` — Linux 6.6.163 LTS 正式版内核（SELinux Enforcing，含 3.5mm 耳机自动检测与 SPM 深度休眠）
+- `images/vendor_a.img` — 64 位精简适配版 Vendor（含自研纯 C Audio / HWC / Sensors / Bluetooth / AIDL Power HAL 及 Enforcing SELinux 策略）
+- `images/system_a.img` — Android 17 (LineageOS 24) 系统镜像
+- `images/lk_a_volup_fastboot.img` — 硬件快捷键修复版 Bootloader（支持免电脑按键进 Fastboot）
+- `images/vbmeta_a_disabled.img`、`images/vbmeta_system_a_disabled.img`、`images/vbmeta_vendor_a_disabled.img` — AVB 校验关闭镜像
+- `tools/pyfastboot.py` — 适配 BF61 `fastbootd`（`VID_0E8D&PID_201C`）的轻量刷机工具
+- `SHA256SUMS.txt` — 全部镜像的 SHA256 校验值
 
-### Target Hardware
+### 刷机步骤（Windows）
 
-| Component | Specification |
-|---|---|
-| **Device** | Famue BF61 64GB (Wi-Fi-only MP4 player) |
-| **SoC** | MediaTek MT6762 / MT6765 (8× ARM Cortex-A53) |
-| **Memory / Storage** | 4 GB LPDDR3-1866 / 64 GB eMMC |
-| **Display & Touch** | 480×800 MIPI-DSI TDDI (`AXS15260 / ST7701S`) |
-| **GPU** | Imagination PowerVR Rogue GE8320 (`BVNC 22.87.104.18`) |
-| **Accelerometer** | MiraMEMS `MSA311-13` (I2C1 `@0x62`) |
-| **Wireless** | MediaTek `MT6631` (Wi-Fi + Bluetooth + FM) |
-| **PMIC / Audio / Charger** | MediaTek `MT6357` + `BQ256xx` |
+> **前置条件**：已安装 Python 3（含 `pyusb` / `libusb` 驱动）与 Android Platform Tools（`adb`），设备已解锁 Bootloader。
 
-### Key Upgrades Over Stock (Linux 4.19 + Android 14)
+1. **校验镜像完整性**（可选但强烈推荐）：核对解压后各 `.img` 文件与 `SHA256SUMS.txt` 一致。
+2. **进入 `fastbootd` 模式**：
+   ```powershell
+   $env:ADB_LIBUSB = "1"
+   adb reboot fastboot
+   ```
+   等待设备进入 `fastbootd` 界面（设备管理器中可见 `VID_0E8D&PID_201C`），然后先结束 adb 服务避免占用 USB 接口：
+   ```powershell
+   $env:ADB_LIBUSB = "1"
+   adb kill-server
+   ```
+3. **依次刷入全部镜像**：
+   ```powershell
+   python tools\pyfastboot.py flash vbmeta_a images\vbmeta_a_disabled.img
+   python tools\pyfastboot.py flash vbmeta_system_a images\vbmeta_system_a_disabled.img
+   python tools\pyfastboot.py flash vbmeta_vendor_a images\vbmeta_vendor_a_disabled.img
+   python tools\pyfastboot.py flash lk_a images\lk_a_volup_fastboot.img
+   python tools\pyfastboot.py flash boot_a images\boot_a.img
+   python tools\pyfastboot.py flash vendor_a images\vendor_a.img
+   python tools\pyfastboot.py flash system_a images\system_a.img
+   ```
+4. **首次从原厂系统跨版本升级请清除数据**（在 Recovery 中选择 *Factory reset -> Format data/factory reset*；若仅升级内核/同版本覆盖更新可跳过此步）。
+5. **重启进入系统**：
+   ```powershell
+   python tools\pyfastboot.py reboot
+   ```
+   首次开机约需 1～2 分钟。
 
-1. **Linux 6.6.163 LTS Kernel (`boot_a.img`)**
-   - Full native eBPF stack required by Android 17 (no 4.19 workarounds needed).
-   - **S6 Hardware Deep Suspend (`spm_psci` + `L10-ddr-sref`)**: powers down all 8 CPU cores + dual clusters with DDR self-refresh; 100% reliable Power Key & RTC wake with Wi-Fi/Bluetooth enabled.
-   - **SELinux `Enforcing`** + `loglevel=1` (visible boot without mid-boot black screen, while keeping `fastbootd` UI clean from kernel log spam).
-2. **5 Custom Pure-C Bionic HALs (`bf61_hals/`, Universal Across Android 14–17 GSIs)**
-   - `sensors_mt6765_iio.c`: native Linux 6.6 IIO accelerometer HAL for `MSA311-13` (3-axis calibrated; accurate portrait and left/right landscape rotation).
-   - `audio_primary_mt6765.c` + `m7_wav_tables.h`: 48 kHz 16-bit speaker audio + decoupled low-frequency speaker haptic synthesis via `/dev/bf61_haptic` (with dual-path wired headphone mute protection).
-   - `audio_bluetooth_bf61.c`: Bluetooth audio HAL.
-   - `hwcomposer_drm.c`: Linux 6.6 DRM/KMS Hardware Composer HAL.
-   - `power_aidl_bf61.c`: 66 KB native AIDL `android.hardware.power` v2 HAL (4.8 MB RSS, replaces legacy `mtkpower@1.0-service`, zero `unknown type` errors).
-3. **Platform Polish & Unbrick Enhancement**
-   - Disabled legacy `pq-2-2` (`AAL`) daemon to eliminate 5-second `/dev/mtk_disp_mgr` error spam and wakeups.
-   - 1-byte `lk_a` patch (`bf61_vendor/make_lk_patch.py`): restores hardware-key Bootloader Fastboot (**Unplug USB + Volume UP + Power** → Fastboot; **Volume DOWN + Power** → Recovery).
-   - Clean `Enforcing` SELinux rules validated with native Android 17 `/system/bin/secilc` (`RC=0`), zero crashes.
+### 实体组合键说明（刷入 `lk_a.img` 后生效）
+- **进入 Bootloader Fastboot**：**先拔掉 USB 数据线**，关机状态下按住 **音量上 + 电源键** 开机。
+- **进入 Recovery**：关机状态下按住 **音量下 + 电源键** 开机。
+- **进入联发科 BROM 救砖模式**：插着 USB 数据线时按住 **音量上** 并强制重启（或断电重连）。
 
-### Feature Status & Known Limitations
+---
 
-- **Working**: DRM/KMS display & PowerVR GE8320 GPU, Wi-Fi (`wlan0` IPv4/IPv6), Bluetooth (`A2DP`), `MSA311-13` auto-rotation, speaker audio & decoupled single-pulse haptics, S6 deep suspend (`sspm=0`), SELinux `Enforcing`, USB (`MTP`/`PTP`/`ADB`/`RNDIS`/`NCM`/`MIDI`), hardware-key Fastboot & Recovery.
-- **Not yet enabled / Limitations**:
-  - **P6 26 MHz clock-off (`sspm=1`)**: non-deterministic 30 s PCM WDT under current BL31/PCM firmware; release locks stable S6 (`sspm=0`).
-  - **3.5 mm wired jack plug-in detection (`accdet`)**: routing and haptic-mute paths are implemented in code, pending physical wired-headphone verification.
-  - **`system_a` signing**: based on upstream LineageOS 24 `test-keys` GSI (with legacy upper-layer `STREAM_ALARM` haptic hook removed); compatible with any `arm64_ab` Android 14–17 GSI.
-
-### Repository Layout
+## 仓库目录结构
 
 ```text
 .
-├── arch/arm64/boot/dts/mediatek/mt6765-famue-bf61.dts   # BF61 Linux 6.6 Device Tree
-├── drivers/misc/bf61/                                   # BF61 custom kernel drivers
-├── drivers/soc/mediatek/mt6765-spm-suspend.c            # MT6765 S6 SPM/PSCI suspend driver
-├── drivers/mfd/mt6358-irq.c                             # MT6358 PMIC wake-IRQ fix
-├── bf61_config/bf61_linux66_defconfig                   # Verified Linux 6.6 .config
-├── bf61_hals/                                           # 5 custom pure-C Bionic HALs (Apache-2.0)
-├── bf61_vendor/                                         # init rc, Enforcing SELinux delta, lk_a patch
-├── bf61_tools/                                          # pyfastboot.py & packing scripts
-├── LICENSE                                              # GNU GPL-2.0-only
-└── README.md
+├── arch/arm64/boot/dts/mediatek/mt6765-famue-bf61.dts   # BF61 Linux 6.6 设备树
+├── drivers/                                             # MT6765 SPM 休眠、AXS15260 屏/触控、MT6631 Wi-Fi/BT、PowerVR GPU 等驱动
+├── sound/soc/                                           # MT6765 AFE、MT6357 Codec 与 ACCDET 3.5mm 耳机检测驱动
+├── bf61_config/bf61_linux66_defconfig                   # 完整内核配置文件
+├── bf61_hals/                                           # 自研纯 C Bionic HAL (Audio / BT / HWC / Sensors / AIDL Power)
+├── bf61_vendor/                                         # init.rc、audio_policy、SELinux Enforcing 策略规则
+├── bf61_tools/                                          # pyfastboot.py 与 lk_a 补丁脚本
+├── LICENSE                                              # Linux 内核协议 (GPL-2.0)
+└── bf61_hals/LICENSE                                    # 自研 HAL 与工具协议 (Apache-2.0)
 ```
 
-### Flashing Guide (From Releases ZIP)
+---
 
-Download **`BF61_Linux66_Android17_发布包.zip`** (~1.93 GB) from **[Releases](../../releases)** and extract it.
+## 从源码编译内核（Linux / WSL2）
 
-| Image (`images/`) | Partition | Flash Mode | Tool |
-|---|---|---|---|
-| `vbmeta_a_disabled.img` | `vbmeta_a` | **BROM** | `mtkclient` (`mtk.py`) |
-| `vbmeta_system_a_disabled.img` | `vbmeta_system_a` | **BROM** | `mtkclient` (`mtk.py`) |
-| `vbmeta_vendor_a_disabled.img` | `vbmeta_vendor_a` | **BROM** | `mtkclient` (`mtk.py`) |
-| `lk_a_volup_fastboot.img` | `lk_a` | **BROM** | `mtkclient` (`mtk.py`) |
-| `boot_a.img` | `boot_a` | **BROM** or **`fastbootd`** | `mtk.py` or `pyfastboot.py` |
-| `vendor_a.img` | `vendor_a` | **`fastbootd`** | `tools\pyfastboot.py` |
-| `system_a.img` | `system_a` | **`fastbootd`** | `tools\pyfastboot.py` |
+> 必须在区分大小写的文件系统（Linux ext4 或 WSL2 原生 ext4 目录）中编译，不要放在不区分大小写的 Windows NTFS 目录。
 
-> **Note**: Stock Google `fastboot.exe` does not enumerate BF61's `fastbootd` (`VID_0E8D&PID_201C`); always use `tools\pyfastboot.py` with Windows Python (`pyusb` + `libusb`). On Windows, set `$env:ADB_LIBUSB="1"` so `adb.exe` connects even in Charge Only mode.
+```bash
+# 安装交叉编译工具链 (Ubuntu / Debian)
+sudo apt update && sudo apt install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev device-tree-compiler python3
 
-```powershell
-# 1. BROM mode (power off, hold Volume UP + plug USB): backup & unlock
-python mtk.py r lk_a,boot_a,dtbo_a,vbmeta_a,nvram orig_lk_a.img,orig_boot_a.img,orig_dtbo_a.img,orig_vbmeta_a.img,orig_nvram.img
-python mtk.py da seccfg unlock
-
-# 2. Flash low-level partitions via BROM
-python mtk.py w vbmeta_a,vbmeta_system_a,vbmeta_vendor_a,lk_a,boot_a images\vbmeta_a_disabled.img,images\vbmeta_system_a_disabled.img,images\vbmeta_vendor_a_disabled.img,images\lk_a_volup_fastboot.img,images\boot_a.img
-python mtk.py reset
-
-# 3. Enter fastbootd (adb reboot fastboot, or Volume DOWN + Power -> Enter fastboot)
-adb kill-server
-python tools\pyfastboot.py cmd getvar:is-userspace
-python tools\pyfastboot.py flash vendor_a images\vendor_a.img
-python tools\pyfastboot.py flash system_a images\system_a.img
-
-# 4. Wipe userdata and reboot (~4-5 min first boot, ~55 s afterwards)
-python tools\pyfastboot.py erase userdata
-python tools\pyfastboot.py reboot
+# 使用内置 defconfig 配置并编译（纯 GCC）
+mkdir -p out
+cp bf61_config/bf61_linux66_defconfig out/.config
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= -j$(nproc) dtbs Image.gz
 ```
 
-### Kernel Build Notes
+---
 
-1. Build with **GCC only** (`ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-`; do not use `LLVM=1`; binutils ≤ 2.45 recommended).
-2. Keep `UTS_RELEASE` exact (`6.6.163-bf61-66-ge0912f2402f4-dirty`) so all 5 vendor wireless `.ko` modules load cleanly.
-3. Delete `out/arch/arm64/kernel/head.o` after modifying DTS (DTB is embedded in `head.S`) and preserve the 101,729-byte `dt_table` in Android boot header v2.
+## 开源协议
 
-### License
+- **Linux 内核源码及内核驱动**：遵循 [GNU General Public License v2.0 (GPL-2.0)](LICENSE)。
+- **自研用户态 HAL（`bf61_hals/`）与刷机脚本（`bf61_tools/`）**：遵循 [Apache License 2.0](bf61_hals/LICENSE)。
 
-- **Linux 6.6.163 kernel source & kernel drivers**: **[GNU General Public License v2.0 only (GPL-2.0-only)](LICENSE)**
-- **Custom user-space HALs (`bf61_hals/`) & scripts (`bf61_tools/`, `bf61_vendor/`)**: **[Apache License 2.0](bf61_hals/LICENSE)**
+---
+
+<a name="english"></a>
+# Famue BF61 — Linux 6.6.163 LTS + Android 17 (LineageOS 24)
+
+Complete Linux **6.6.163 LTS** kernel source, custom pure-C Bionic Android HALs, bootloader hardware-key patch, and ready-to-flash release package bringing **Android 17 (LineageOS 24)** to the **Famue BF61 64GB** (MediaTek MT6762 / MT6765, originally shipped with Linux 4.19 + Android 14).
+
+> ⚠️ **Disclaimer**
+> Flashing custom firmware carries inherent risk. Always back up your stock partitions (`nvram`, `nvdata`, `proinfo`, `boot_a`, `vendor_a`, `lk_a`) via `mtkclient` beforehand. No device-specific partitions or private signing keys are included in this repository or release archive.
+
+---
+
+## Hardware Support Matrix
+
+| Component | Hardware / Implementation | Status | Notes |
+| :--- | :--- | :---: | :--- |
+| **SoC / RAM** | MediaTek MT6762 / MT6765 (8× Cortex-A53) / 4GB LPDDR3 | ✅ Working | Linux 6.6.163 LTS (`aarch64`) |
+| **Display & Backlight** | 480×800 `AXS15260` MIPI-DSI + PWM backlight | ✅ Working | 60Hz native DRM/KMS + custom HWC |
+| **Touchscreen** | `AXS15260` I2C 5-point capacitive touch | ✅ Working | Full touch & gestures |
+| **GPU** | PowerVR Rogue GE8320 (OpenGL ES 3.2) | ✅ Working | Hardware GPU compositing, UI & 3D |
+| **Wi-Fi / Bluetooth** | MediaTek MT6631 (2.4GHz / 5GHz + BT) | ✅ Working | Wi-Fi & Bluetooth A2DP audio |
+| **Speaker & Haptics** | MT6357 Codec + Ext PA + custom Audio HAL | ✅ Working | DL1/DL2 HW mix + low-freq speaker haptics |
+| **3.5mm Headphone Jack** | MT6357 PMIC `ACCDET EINT0` + `switch/h2w` | ✅ Working | Instant plug/unplug routing; haptics auto-muted on headphones |
+| **Accelerometer** | MiraMEMS `MSA311` I2C (IIO) | ✅ Working | Custom IIO Sensor HAL, auto-rotation |
+| **Power & Deep Sleep** | MT6765 SPM PSCI suspend + custom AIDL Power HAL | ✅ Working | True SPM sleep, RTC & power-key wake |
+| **Charging & Fuel Gauge** | ETA696x / BQ25601 + MT6357 gauge | ✅ Working | Charging & battery reporting |
+| **USB (MTP / ADB)** | MediaTek MUSB (FunctionFS / GadgetFS) | ✅ Working | Charge-only / MTP / ADB switching |
+| **Hardware Key Shortcuts** | 1-byte `lk_a` bootloader patch | ✅ Working | Unplugged Vol+ & Power → Fastboot; Vol- & Power → Recovery |
+| **SELinux** | `Enforcing` | ✅ Working | Zero AVC denials |
+| **Storage & microSD** | 64GB eMMC + external TF card slot | ✅ Working | Full read/write |
+| **Video Playback** | 8-core NEON SW decode + PowerVR GE8320 GPU render | ℹ️ Note | Legacy 4.19 MT6765 OMX VDEC is not in mainline 6.6; use native video apps at 480P/720P H.264 |
+
+---
+
+## Flashing Guide
+
+Download **`BF61_Linux66_Android17_发布包.zip`** from **[Releases](https://github.com/Chanyouhi/BF61-Linux6.6-Android17-ROM/releases)** and extract it.
+
+1. Reboot into `fastbootd` (with `ADB_LIBUSB=1` on Windows), then stop the ADB server so `pyfastboot.py` can access USB exclusively:
+   ```powershell
+   $env:ADB_LIBUSB = "1"
+   adb reboot fastboot
+   # Wait for fastbootd screen (VID_0E8D&PID_201C), then:
+   adb kill-server
+   ```
+2. Flash the images:
+   ```powershell
+   python tools\pyfastboot.py flash vbmeta_a images\vbmeta_a_disabled.img
+   python tools\pyfastboot.py flash vbmeta_system_a images\vbmeta_system_a_disabled.img
+   python tools\pyfastboot.py flash vbmeta_vendor_a images\vbmeta_vendor_a_disabled.img
+   python tools\pyfastboot.py flash lk_a images\lk_a_volup_fastboot.img
+   python tools\pyfastboot.py flash boot_a images\boot_a.img
+   python tools\pyfastboot.py flash vendor_a images\vendor_a.img
+   python tools\pyfastboot.py flash system_a images\system_a.img
+   ```
+3. Format userdata in Recovery when migrating from stock Android 14 (skip for dirty upgrades on the same ROM), then reboot:
+   ```powershell
+   python tools\pyfastboot.py reboot
+   ```
+
+### Hardware Key Combinations (with patched `lk_a.img`)
+- **Bootloader Fastboot**: **Unplug USB first**, then hold **Volume UP + Power**.
+- **Recovery**: Hold **Volume DOWN + Power**.
+- **MediaTek BROM**: Hold **Volume UP** while plugging in USB / rebooting.
+
+---
+
+## Building the Kernel from Source
+
+Use a case-sensitive Linux filesystem (native Linux or WSL2 ext4):
+
+```bash
+mkdir -p out
+cp bf61_config/bf61_linux66_defconfig out/.config
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= -j$(nproc) dtbs Image.gz
+```
+
+---
+
+## License
+
+- **Linux Kernel & Drivers**: [GNU General Public License v2.0 (GPL-2.0)](LICENSE)
+- **Custom Userspace HALs (`bf61_hals/`) & Tools (`bf61_tools/`)**: [Apache License 2.0](bf61_hals/LICENSE)

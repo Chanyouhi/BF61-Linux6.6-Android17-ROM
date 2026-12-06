@@ -6,11 +6,18 @@
  * Author: Nicolas Belin <nbelin@baylibre.com>
  */
 
+#include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
-#include <sound/soc.h>
-#include <sound/tlv.h>
+#include <linux/extcon-provider.h>
+#include <linux/interrupt.h>
+#include <linux/irqdomain.h>
+#include <linux/kdev_t.h>
+#include <linux/mfd/mt6357/core.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/regulator/consumer.h>
+#include <sound/soc.h>
+#include <sound/tlv.h>
 
 #include "mt6357.h"
 
@@ -1798,6 +1805,236 @@ static int mt6357_parse_dt(struct mt6357_priv *priv)
 	return 0;
 }
 
+
+#ifndef MT6357_AUD_TOP_RST_CON0
+#define MT6357_AUD_TOP_RST_CON0		0x209a
+#define MT6357_AUD_TOP_INT_STATUS0	0x20ae
+#define MT6357_AUDENC_ANA_CON6		0x2194
+#define MT6357_AUDENC_ANA_CON10		0x219c
+#define MT6357_ACCDET_CON1		0x230a
+#define MT6357_ACCDET_CON2		0x230c
+#define MT6357_ACCDET_CON12		0x2320
+#define MT6357_ACCDET_CON15		0x2326
+#define MT6357_ACCDET_CON18		0x232c
+#define MT6357_ACCDET_CON24		0x2338
+#endif
+
+/*
+ * MT6357 PMIC ACCDET EINT0 3.5mm Headphone Jack Detection
+ * Live-verified on Famue BF61:
+ *   - Unplugged:  CON18=0x8000 (EINT0 LOW)
+ *   - Plugged in: CON18=0xc700 (EINT0 HIGH) -> active-HIGH jack!
+ * Reports both /sys/devices/virtual/switch/h2w (u:object_r:sysfs_switch:s0,
+ * natively observed by Android 14-17 WiredAccessoryManager under Enforcing)
+ * and /sys/class/extcon/extcon0 (EXTCON_JACK_HEADPHONE).
+ */
+static const unsigned int mt6357_jack_cables[] = {
+	EXTCON_JACK_HEADPHONE,
+	EXTCON_NONE,
+};
+
+static ssize_t h2w_name_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "h2w\n");
+}
+
+static ssize_t h2w_state_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct mt6357_priv *priv = dev_get_drvdata(dev);
+
+	/* Android BIT_HEADSET_NO_MIC = 2 (AUDIO_DEVICE_OUT_WIRED_HEADPHONE) */
+	return sysfs_emit(buf, "%d\n", priv->jack_plugged ? 2 : 0);
+}
+
+static DEVICE_ATTR(name, 0444, h2w_name_show, NULL);
+static DEVICE_ATTR(state, 0444, h2w_state_show, NULL);
+
+static struct attribute *h2w_attrs[] = {
+	&dev_attr_name.attr,
+	&dev_attr_state.attr,
+	NULL,
+};
+
+static const struct attribute_group h2w_attr_group = {
+	.attrs = h2w_attrs,
+};
+
+static const struct attribute_group *h2w_attr_groups[] = {
+	&h2w_attr_group,
+	NULL,
+};
+
+static void mt6357_h2w_notify(struct mt6357_priv *priv, bool plugged)
+{
+	if (priv->switch_dev) {
+		char name_buf[] = "SWITCH_NAME=h2w";
+		char state_buf[32];
+		char *envp[3] = { name_buf, state_buf, NULL };
+
+		snprintf(state_buf, sizeof(state_buf), "SWITCH_STATE=%d",
+			 plugged ? 2 : 0);
+		kobject_uevent_env(&priv->switch_dev->kobj, KOBJ_CHANGE, envp);
+	}
+	if (priv->jack_edev)
+		extcon_set_state_sync(priv->jack_edev, EXTCON_JACK_HEADPHONE, plugged);
+}
+
+static void mt6357_accdet_eint0_clear_irq(struct mt6357_priv *priv)
+{
+	unsigned int st = 0;
+	int i;
+
+	regmap_update_bits(priv->regmap, MT6357_ACCDET_CON12, BIT(10), BIT(10));
+	for (i = 0; i < 40; i++) {
+		regmap_read(priv->regmap, MT6357_ACCDET_CON12, &st);
+		if (!(st & BIT(2)))
+			break;
+		usleep_range(100, 200);
+	}
+	regmap_update_bits(priv->regmap, MT6357_ACCDET_CON12, BIT(10), 0);
+	regmap_write(priv->regmap, MT6357_AUD_TOP_INT_STATUS0, BIT(6));
+}
+
+static irqreturn_t mt6357_accdet_eint0_irq(int irq, void *data)
+{
+	struct mt6357_priv *priv = data;
+	unsigned int con12 = 0, con18 = 0;
+	bool plugged;
+
+	mutex_lock(&priv->jack_lock);
+	regmap_read(priv->regmap, MT6357_ACCDET_CON12, &con12);
+	if (!(con12 & BIT(2))) {
+		mutex_unlock(&priv->jack_lock);
+		return IRQ_NONE;
+	}
+
+	regmap_read(priv->regmap, MT6357_ACCDET_CON18, &con18);
+
+	/*
+	 * Active-HIGH jack (verified live on BF61):
+	 * CON12 bit 14 == 1 -> trigger on HIGH (plug-in, con18=0xc700)
+	 * CON12 bit 14 == 0 -> trigger on LOW  (plug-out, con18=0x8000)
+	 */
+	plugged = !!(con12 & BIT(14));
+
+	if (plugged) {
+		/* Wait for LOW (unplug) with fast 32ms debounce (0x0a) */
+		regmap_update_bits(priv->regmap, MT6357_ACCDET_CON15,
+				   GENMASK(6, 3), 0x0a << 3);
+		regmap_update_bits(priv->regmap, MT6357_ACCDET_CON12,
+				   BIT(14), 0);
+	} else {
+		/* Wait for HIGH (plug-in) with 64ms debounce (0x0c) */
+		regmap_update_bits(priv->regmap, MT6357_ACCDET_CON15,
+				   GENMASK(6, 3), 0x0c << 3);
+		regmap_update_bits(priv->regmap, MT6357_ACCDET_CON12,
+				   BIT(14), BIT(14));
+	}
+
+	mt6357_accdet_eint0_clear_irq(priv);
+	priv->jack_plugged = plugged;
+	dev_info(priv->dev,
+		 "mt6357-accdet: 3.5mm headphone %s (con12=0x%04x con18=0x%04x)\n",
+		 plugged ? "PLUGGED IN" : "UNPLUGGED", con12, con18);
+	mutex_unlock(&priv->jack_lock);
+
+	mt6357_h2w_notify(priv, plugged);
+
+	return IRQ_HANDLED;
+}
+
+static void mt6357_accdet_eint0_init(struct mt6357_priv *priv,
+				     struct mt6397_chip *mt6397)
+{
+	int ret;
+
+	mutex_init(&priv->jack_lock);
+	if (!mt6397 || !mt6397->irq_domain) {
+		dev_warn(priv->dev, "mt6357-accdet: no parent irq_domain\n");
+		return;
+	}
+
+	/* Register /sys/devices/virtual/switch/h2w (sysfs_switch in AOSP plat_sepolicy) */
+	priv->switch_class = class_create("switch");
+	if (!IS_ERR(priv->switch_class)) {
+		priv->switch_dev = device_create_with_groups(priv->switch_class, NULL,
+							     MKDEV(0, 0), priv,
+							     h2w_attr_groups, "h2w");
+		if (IS_ERR(priv->switch_dev)) {
+			dev_err(priv->dev, "mt6357-accdet: switch/h2w create failed: %ld\n",
+				PTR_ERR(priv->switch_dev));
+			priv->switch_dev = NULL;
+		}
+	} else {
+		priv->switch_class = NULL;
+	}
+
+	/* Also register standard Linux extcon device */
+	priv->jack_edev = devm_extcon_dev_allocate(priv->dev, mt6357_jack_cables);
+	if (!IS_ERR(priv->jack_edev)) {
+		ret = devm_extcon_dev_register(priv->dev, priv->jack_edev);
+		if (ret) {
+			dev_err(priv->dev, "mt6357-accdet: extcon register failed: %d\n", ret);
+			priv->jack_edev = NULL;
+		} else {
+			extcon_set_state_sync(priv->jack_edev, EXTCON_JACK_HEADPHONE, false);
+		}
+	} else {
+		priv->jack_edev = NULL;
+	}
+
+	/* Ensure ACCDET clock is enabled and cleanly reset ACCDET block */
+	regmap_update_bits(priv->regmap, MT6357_AUD_TOP_CKPDN_CON0, BIT(0), 0);
+	regmap_update_bits(priv->regmap, MT6357_AUD_TOP_RST_CON0, BIT(1), BIT(1));
+	udelay(50);
+	regmap_update_bits(priv->regmap, MT6357_AUD_TOP_RST_CON0, BIT(1), 0);
+
+	/* Connect PMIC HP_EINT to ACCDET comparator (Mode 1 = 0x0807) + fast discharge */
+	regmap_update_bits(priv->regmap, MT6357_AUDENC_ANA_CON10, 0x0807, 0x0807);
+	regmap_update_bits(priv->regmap, MT6357_AUDENC_ANA_CON6,
+			   BIT(7) | BIT(5), BIT(7) | BIT(5));
+
+	/* SW mode + fast discharge */
+	regmap_update_bits(priv->regmap, MT6357_ACCDET_CON24,
+			   BIT(2) | BIT(4), BIT(4));
+
+	/* EINT0 PWM width=2, thresh=6, plug-in debounce=64ms (0x0c) */
+	regmap_update_bits(priv->regmap, MT6357_ACCDET_CON15,
+			   GENMASK(13, 12) | GENMASK(10, 8) | GENMASK(6, 3),
+			   (2 << 12) | (6 << 8) | (0x0c << 3));
+
+	/* Active-HIGH plug-in trigger (CON12 bit 14 = 1) & clear stale IRQ */
+	regmap_update_bits(priv->regmap, MT6357_ACCDET_CON12, BIT(14), BIT(14));
+	mt6357_accdet_eint0_clear_irq(priv);
+
+	priv->accdet_eint0_irq = irq_create_mapping(mt6397->irq_domain,
+						    MT6357_IRQ_ACCDET_EINT0);
+	if (priv->accdet_eint0_irq <= 0) {
+		dev_err(priv->dev, "mt6357-accdet: failed to map EINT0 irq\n");
+		return;
+	}
+
+	ret = devm_request_threaded_irq(priv->dev, priv->accdet_eint0_irq,
+					NULL, mt6357_accdet_eint0_irq,
+					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+					"mt6357-accdet-eint0", priv);
+	if (ret) {
+		dev_err(priv->dev, "mt6357-accdet: request_irq(%d) failed: %d\n",
+			priv->accdet_eint0_irq, ret);
+		return;
+	}
+
+	/* Enable EINT0 PWM + comparator after IRQ handler is armed */
+	regmap_update_bits(priv->regmap, MT6357_ACCDET_CON2,
+			   BIT(3) | BIT(11), BIT(3) | BIT(11));
+	regmap_update_bits(priv->regmap, MT6357_ACCDET_CON1, BIT(2), BIT(2));
+
+	dev_info(priv->dev, "mt6357-accdet: EINT0 active-HIGH jack detection armed (irq=%d, switch/h2w=%s)\n",
+		 priv->accdet_eint0_irq, priv->switch_dev ? "ok" : "err");
+}
+
 static int mt6357_platform_driver_probe(struct platform_device *pdev)
 {
 	struct mt6397_chip *mt6397 = dev_get_drvdata(pdev->dev.parent);
@@ -1826,6 +2063,8 @@ static int mt6357_platform_driver_probe(struct platform_device *pdev)
 	pdev->dev.coherent_dma_mask = DMA_BIT_MASK(64);
 	if (!pdev->dev.dma_mask)
 		pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
+
+	mt6357_accdet_eint0_init(priv, mt6397);
 
 	return devm_snd_soc_register_component(&pdev->dev,
 					       &mt6357_soc_component_driver,
