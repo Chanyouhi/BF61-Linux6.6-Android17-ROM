@@ -94,7 +94,9 @@ To replace `Image.gz` inside `boot_a.img` with another KMI-compatible `android15
 ./scripts/repack_boot_gki.sh boot_a.img new_Image.gz boot_a_new.img
 ```
 
-## License
+## License & Upstream Source Attribution / 开源协议与上游源码声明
 
-- `bf61_board_modules/`: GPL-2.0 (`LICENSE`)
-- `bf61_hals/`: See `bf61_hals/LICENSE`
+- **Linux Kernel & Android Common Kernel (`boot_a.img` / `Image.gz`)**: Licensed under the **GNU General Public License v2.0 (GPL-2.0)**. Upstream source: [Google Android Common Kernel (`kernel/common`)](https://android.googlesource.com/kernel/common), branch `android15-6.6`, commit `170954b20ad9307c64c3ce705b609f50852e65ad`, built with `gki_defconfig` (zero in-tree modifications).
+- **SoC kernel modules (40 `.ko`)**: Licensed under **GPL-2.0** (with `pvrsrvkm` under **Dual MIT/GPL-2.0** and portions of `conn` under **Dual BSD/GPL-2.0**). Full source in [Chanyouhi/MT6765-GKI-6.6-Kernel](https://github.com/Chanyouhi/MT6765-GKI-6.6-Kernel).
+- **BF61 board modules (`bf61_board_modules/`, 9 `.ko`)**: Licensed under **GPL-2.0** (see [`LICENSE`](LICENSE)).
+- **Custom userspace HALs (`bf61_hals/`)**: Licensed under **Apache-2.0** (see [`bf61_hals/LICENSE`](bf61_hals/LICENSE)).
