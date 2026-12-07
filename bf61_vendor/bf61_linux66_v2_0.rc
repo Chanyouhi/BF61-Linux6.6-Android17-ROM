@@ -1,0 +1,95 @@
+# BF61 Official Google GKI 2.0 (android15-6.6) Stage 2 modules, runtime perms & USB UDC
+on init
+    insmod /vendor/lib/modules/bf61_ashmem.ko
+    insmod /vendor/lib/modules/bf61_vibrator.ko
+    insmod /vendor/lib/modules/mtk_thermal.ko
+    insmod /vendor/lib/modules/mt6765-cpufreq.ko
+    insmod /vendor/lib/modules/msa311.ko
+    insmod /vendor/lib/modules/bf61_ion.ko
+    insmod /vendor/lib/modules/bf61_ged.ko
+    insmod /vendor/lib/modules/pvrsrvkm.ko
+    insmod /vendor/lib/modules/snd-soc-mt6357.ko
+    insmod /vendor/lib/modules/snd-soc-mt6765-afe.ko
+    insmod /vendor/lib/modules/snd-soc-mt6765-mt6357.ko
+    insmod /vendor/lib/modules/cfg80211.ko
+    insmod /vendor/lib/modules/connadp.ko
+    insmod /vendor/lib/modules/wmt_drv.ko
+    insmod /vendor/lib/modules/bt_drv_connac1x.ko
+    insmod /vendor/lib/modules/mt6765_spm_gki.ko
+
+on post-fs
+    setprop sys.usb.controller musb-hdrc.3.auto
+    setprop vendor.usb.controller musb-hdrc.3.auto
+    setprop vendor.usb.acm_enable 0
+    setprop vendor.usb.acm_cnt 0
+    chmod 0666 /dev/dri/card0
+    chmod 0666 /dev/dri/card1
+    chmod 0666 /dev/dri/card2
+    chmod 0666 /dev/dri/card3
+    chmod 0666 /dev/dri/renderD128
+    chown system graphics /dev/dri/card0
+    chown system graphics /dev/dri/card1
+    chown system graphics /dev/dri/card2
+    chown system graphics /dev/dri/card3
+    chown system graphics /dev/dri/renderD128
+    chmod 0666 /dev/pvr_sync
+    chmod 0666 /dev/ion
+    chmod 0666 /dev/ashmem
+    chmod 0666 /dev/dma_heap/system
+    chmod 0660 /dev/snd/controlC0
+    chmod 0660 /dev/snd/pcmC0D0p
+    chmod 0660 /dev/snd/pcmC0D1p
+    chmod 0660 /dev/snd/pcmC0D2c
+    chmod 0660 /dev/snd/pcmC0D0c
+    chown system audio /dev/snd/controlC0
+    chown system audio /dev/snd/pcmC0D0p
+    chown system audio /dev/snd/pcmC0D1p
+    chown system audio /dev/snd/pcmC0D2c
+    chown system audio /dev/snd/pcmC0D0c
+    chmod 0664 /sys/class/leds/lcd-backlight/brightness
+    chown system system /sys/class/leds/lcd-backlight/brightness
+    chmod 0666 /sys/class/timed_output/vibrator/enable
+    chown system system /sys/class/timed_output/vibrator/enable
+    chmod 0666 /dev/bf61_haptic
+    chown system audio /dev/bf61_haptic
+    chmod 0644 /sys/class/android_usb/android0/state
+
+on boot
+    write /sys/bus/iio/devices/iio:device0/in_accel_scale 0.009580
+    chmod 0644 /sys/bus/iio/devices/iio:device0/in_accel_scale
+    setprop sys.usb.controller musb-hdrc.3.auto
+    setprop vendor.usb.controller musb-hdrc.3.auto
+    setprop vendor.usb.acm_enable 0
+    setprop vendor.usb.acm_cnt 0
+    setprop sys.usb.config adb
+    chmod 0666 /dev/dri/card0
+    chmod 0666 /dev/dri/card1
+    chmod 0666 /dev/dri/card2
+    chmod 0666 /dev/dri/card3
+    chmod 0666 /dev/dri/renderD128
+    chown system graphics /dev/dri/card0
+    chown system graphics /dev/dri/card1
+    chown system graphics /dev/dri/card2
+    chown system graphics /dev/dri/card3
+    chown system graphics /dev/dri/renderD128
+    chmod 0666 /dev/pvr_sync
+    chmod 0666 /dev/ion
+    chmod 0666 /dev/ashmem
+    chmod 0666 /dev/dma_heap/system
+    chmod 0660 /dev/snd/controlC0
+    chmod 0660 /dev/snd/pcmC0D0p
+    chmod 0660 /dev/snd/pcmC0D1p
+    chmod 0660 /dev/snd/pcmC0D2c
+    chmod 0660 /dev/snd/pcmC0D0c
+    chown system audio /dev/snd/controlC0
+    chown system audio /dev/snd/pcmC0D0p
+    chown system audio /dev/snd/pcmC0D1p
+    chown system audio /dev/snd/pcmC0D2c
+    chown system audio /dev/snd/pcmC0D0c
+    chmod 0664 /sys/class/leds/lcd-backlight/brightness
+    chown system system /sys/class/leds/lcd-backlight/brightness
+    chmod 0666 /sys/class/timed_output/vibrator/enable
+    chown system system /sys/class/timed_output/vibrator/enable
+    chmod 0666 /dev/bf61_haptic
+    chown system audio /dev/bf61_haptic
+    chmod 0644 /sys/class/android_usb/android0/state

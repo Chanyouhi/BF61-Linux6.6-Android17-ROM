@@ -1,0 +1,22 @@
+on init
+    setprop sys.usb.configfs 1
+    setprop sys.usb.controller "musb-hdrc.3.auto"
+    setprop sys.usb.ffs.aio_compat 0
+
+on fs
+    # Plan 1: do not race adbd before init.rc mounts configfs/functionfs
+
+on post-fs
+    # Support A/B feature for emmc boot region
+    symlink /dev/block/sda /dev/block/mmcblk0boot0
+    symlink /dev/block/sdb /dev/block/mmcblk0boot1
+    symlink /dev/block/mmcblk0boot0 /dev/block/platform/bootdevice/by-name/preloader_a
+    symlink /dev/block/mmcblk0boot1 /dev/block/platform/bootdevice/by-name/preloader_b
+    symlink /dev/block/mmcblk0boot0 /dev/block/by-name/preloader_a
+    symlink /dev/block/mmcblk0boot1 /dev/block/by-name/preloader_b
+
+    exec u:r:update_engine:s0 root root -- /system/bin/mtk_plpath_utils
+
+on boot
+    wait /sys/class/udc/musb-hdrc.3.auto 10
+    setprop sys.usb.config adb
