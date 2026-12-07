@@ -40,7 +40,35 @@ extern int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 #define SENSOR_STATUS_ACCURACY_HIGH 3
 
 #define HANDLE_ACCEL 1
-#define IIO_BASE "/sys/bus/iio/devices/iio:device0"
+#define IIO_FALLBACK "/sys/bus/iio/devices/iio:device0"
+
+static int find_msa311_iio_base(char *out, size_t sz) {
+    char path[128], name[64];
+    for (int i = 0; i < 16; i++) {
+        snprintf(path, sizeof(path), "/sys/bus/iio/devices/iio:device%d/name", i);
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, name, sizeof(name) - 1);
+            close(fd);
+            if (n > 0) {
+                name[n] = '\0';
+                if (strncmp(name, "msa311", 6) == 0) {
+                    snprintf(out, sz, "/sys/bus/iio/devices/iio:device%d", i);
+                    return 0;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        snprintf(path, sizeof(path), "/sys/bus/iio/devices/iio:device%d/in_accel_x_raw", i);
+        if (access(path, R_OK) == 0) {
+            snprintf(out, sz, "/sys/bus/iio/devices/iio:device%d", i);
+            return 0;
+        }
+    }
+    snprintf(out, sz, "%s", IIO_FALLBACK);
+    return -1;
+}
 
 struct hw_module_t;
 struct hw_device_t;
@@ -228,6 +256,7 @@ struct bf61_sensors_dev {
     int pending_flushes;
     int64_t delay_ns;
     float scale;
+    char iio_base[96];
     bool closed;
 };
 
@@ -259,16 +288,18 @@ static int bf61_activate(struct sensors_poll_device_t *dev, int handle, int enab
     pthread_mutex_lock(&s->lock);
     s->accel_enabled = (enabled != 0);
     if (s->accel_enabled) {
-        char buf[64];
+        char path[160], buf[64];
         float sc = 0.0f;
-        if (read_sysfs_str(IIO_BASE "/in_accel_scale", buf, sizeof(buf)) == 0 &&
+        find_msa311_iio_base(s->iio_base, sizeof(s->iio_base));
+        snprintf(path, sizeof(path), "%s/in_accel_scale", s->iio_base);
+        if (read_sysfs_str(path, buf, sizeof(buf)) == 0 &&
             parse_float_simple(buf, &sc) == 0 && sc > 0.0f) {
             s->scale = sc;
         }
     }
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->lock);
-    ALOGI("activate(handle=%d, enabled=%d) scale=%.6f", handle, enabled, (double)s->scale);
+    ALOGI("activate(handle=%d, enabled=%d) base=%s scale=%.6f", handle, enabled, s->iio_base, (double)s->scale);
     return 0;
 }
 
@@ -346,10 +377,14 @@ static int bf61_poll(struct sensors_poll_device_t *dev, sensors_event_t *data, i
     pthread_mutex_unlock(&s->lock);
     if (!still_enabled) return 0;
 
+    char px[160], py[160], pz[160];
+    snprintf(px, sizeof(px), "%s/in_accel_x_raw", s->iio_base);
+    snprintf(py, sizeof(py), "%s/in_accel_y_raw", s->iio_base);
+    snprintf(pz, sizeof(pz), "%s/in_accel_z_raw", s->iio_base);
     int rx = 0, ry = 0, rz = 0;
-    if (read_sysfs_int(IIO_BASE "/in_accel_x_raw", &rx) == 0 &&
-        read_sysfs_int(IIO_BASE "/in_accel_y_raw", &ry) == 0 &&
-        read_sysfs_int(IIO_BASE "/in_accel_z_raw", &rz) == 0) {
+    if (read_sysfs_int(px, &rx) == 0 &&
+        read_sysfs_int(py, &ry) == 0 &&
+        read_sysfs_int(pz, &rz) == 0) {
         /*
          * Calibrated live on BF61 MSA311-13 (mounted on PCB back):
          *   upright:       raw_y < 0  -> android_y = -raw_y * scale (+1g)
@@ -397,9 +432,11 @@ static int bf61_open_sensors(const struct hw_module_t *module, const char *id,
     s->delay_ns = 20000000LL;
     s->scale = 0.076641f;
 
-    char buf[64];
+    char path[160], buf[64];
     float sc = 0.0f;
-    if (read_sysfs_str(IIO_BASE "/in_accel_scale", buf, sizeof(buf)) == 0 &&
+    find_msa311_iio_base(s->iio_base, sizeof(s->iio_base));
+    snprintf(path, sizeof(path), "%s/in_accel_scale", s->iio_base);
+    if (read_sysfs_str(path, buf, sizeof(buf)) == 0 &&
         parse_float_simple(buf, &sc) == 0 && sc > 0.0f) {
         s->scale = sc;
     }
@@ -415,7 +452,7 @@ static int bf61_open_sensors(const struct hw_module_t *module, const char *id,
     s->dev.flush = bf61_flush;
 
     *device = &s->dev.v0.common;
-    ALOGI("Opened BF61 MSA311 IIO sensors HAL (v1.3, scale=%.6f)", (double)s->scale);
+    ALOGI("Opened BF61 MSA311 IIO sensors HAL (v1.3, base=%s, scale=%.6f)", s->iio_base, (double)s->scale);
     return 0;
 }
 

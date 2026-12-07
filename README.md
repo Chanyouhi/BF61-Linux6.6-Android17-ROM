@@ -47,7 +47,7 @@ BF61-Linux6.6-Android17-ROM/
 ├── bf61_vendor/               # Android 17 SELinux CIL delta, file_contexts, init rc, vendor scripts
 ├── boot_ramdisk/              # Modified text configs from boot_a ramdisk and module load lists
 ├── scripts/                   # repack_boot_gki.sh (Boot Header v3 Image.gz repacker)
-├── SHA256SUMS_v2.0.txt        # Release image checksums
+├── SHA256SUMS_v2.0.1.txt        # Release image checksums
 └── README.md
 ```
 
@@ -61,13 +61,13 @@ BF61-Linux6.6-Android17-ROM/
 | Audio & 3.5mm Jack | Working | `snd-soc-mt6357` (ACCDET EINT0), `snd-soc-mt6765-afe`, Audio HAL |
 | Haptic | Working | `bf61_vibrator` (`/dev/bf61_haptic`), muted when wired headphones are plugged in |
 | Accelerometer (MSA311) | Working | `msa311` IIO driver + Sensors HAL |
-| Deep Suspend | Working | `mt6765_spm_gki` (SPM + PSCI) + AIDL v2 Power HAL |
+| Deep Suspend | Working | `mt6765_spm_gki` (`spm_cmd2` L10 + `suspend_set_ops`) + AIDL v2 Power HAL |
 | USB (ADB / MTP / Fastboot) | Working | `musb_hdrc`, `mediatek_musb`, `phy-mtk-tphy` |
 | Boot Modes | Working | Android 17, stock `lk_a` Fastboot, `fastbootd`, Recovery UI |
 
-## Flashing (v2.0) / 刷机步骤
+## Flashing (v2.0.1) / 刷机步骤
 
-Download `boot_a.img`, `vendor_boot_a.img`, `vendor_a.img`, `vbmeta_a.img`, and `SHA256SUMS_v2.0.txt` from [Releases (`v2.0`)](https://github.com/Chanyouhi/BF61-Linux6.6-Android17-ROM/releases/tag/v2.0).
+Download `boot_a.img`, `vendor_boot_a.img`, `vendor_a.img`, `vbmeta_a.img`, and `SHA256SUMS_v2.0.1.txt` from [Releases (`v2.0`)](https://github.com/Chanyouhi/BF61-Linux6.6-Android17-ROM/releases/tag/v2.0.1).
 
 Prerequisites:
 - Unlocked bootloader with stock GPT, stock `lk_a`, and stock `dtbo_a`.

@@ -57,6 +57,10 @@ on post-fs
 on boot
     write /sys/bus/iio/devices/iio:device0/in_accel_scale 0.009580
     chmod 0644 /sys/bus/iio/devices/iio:device0/in_accel_scale
+    write /sys/bus/iio/devices/iio:device1/in_accel_scale 0.009580
+    chmod 0644 /sys/bus/iio/devices/iio:device1/in_accel_scale
+    write /sys/bus/iio/devices/iio:device2/in_accel_scale 0.009580
+    chmod 0644 /sys/bus/iio/devices/iio:device2/in_accel_scale
     setprop sys.usb.controller musb-hdrc.3.auto
     setprop vendor.usb.controller musb-hdrc.3.auto
     setprop vendor.usb.acm_enable 0
